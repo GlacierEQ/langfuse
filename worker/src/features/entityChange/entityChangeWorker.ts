@@ -3,6 +3,7 @@ import {
   logger,
   type EntityChangeEventType,
 } from "@langfuse/shared/src/server";
+import { skillVersionProcessor } from "./skillVersionProcessor";
 import { promptVersionProcessor } from "./promptVersionProcessor";
 
 /**
@@ -12,21 +13,29 @@ export const entityChangeWorker = async (
   event: EntityChangeEventType,
 ): Promise<void> => {
   try {
-    logger.debug(
-      `Processing entity change event for entity ${event.entityType}`,
-      { event: JSON.stringify(event, null, 2) },
-    );
+    if (logger.isLevelEnabled("debug")) {
+      logger.debug(
+        `Processing entity change event for entity ${event.entityType}`,
+        { event: JSON.stringify(event, null, 2) },
+      );
+    }
 
     const span = getCurrentSpan();
 
     if (span) {
       span.setAttribute("entityType", event.entityType);
       span.setAttribute("projectId", event.projectId);
-      span.setAttribute("promptId", event.promptId);
+      if (event.entityType === "prompt-version") {
+        span.setAttribute("promptId", event.promptId);
+      } else {
+        span.setAttribute("skillId", event.skillId);
+      }
       span.setAttribute("action", event.action);
     }
 
     switch (event.entityType) {
+      case "skill-version":
+        return await skillVersionProcessor(event);
       case "prompt-version":
         return await promptVersionProcessor(event);
       default:

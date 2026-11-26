@@ -1,13 +1,10 @@
-import { Trace } from "@/src/components/trace";
-import { ObservationPreview } from "@/src/components/trace/ObservationPreview";
-import { TracePreview } from "@/src/components/trace/TracePreview";
+import { useReadPath } from "@/src/features/events/hooks/useReadPath";
+import { Trace } from "@/src/features/traces/components/Trace";
 import {
   type AnnotationQueueItem,
-  AnnotationQueueObjectType,
-  type ValidatedScoreConfig,
+  type ScoreConfigDomain,
 } from "@langfuse/shared";
-import { useEffect } from "react";
-import { StringParam, useQueryParam } from "use-query-params";
+import type { AnnotationCommentFlush } from "@/src/features/scores/types";
 import { AnnotationDrawerSection } from "../shared/AnnotationDrawerSection";
 import { AnnotationProcessingLayout } from "../shared/AnnotationProcessingLayout";
 
@@ -17,82 +14,39 @@ interface TraceAnnotationProcessorProps {
     lockedByUser: { name: string | null | undefined } | null;
   };
   data: any; // Trace data with observations and scores
-  view: "showTree" | "hideTree";
-  configs: ValidatedScoreConfig[];
+  configs: ScoreConfigDomain[];
   projectId: string;
+  commentFlushRef?: React.Ref<AnnotationCommentFlush>;
 }
 
 export const TraceAnnotationProcessor: React.FC<
   TraceAnnotationProcessorProps
-> = ({ item, data, view, configs, projectId }) => {
+> = ({ item, data, configs, projectId, commentFlushRef }) => {
+  const { isV4 } = useReadPath();
   const traceId = item.parentTraceId ?? item.objectId;
-
-  const [currentObservationId, setCurrentObservationId] = useQueryParam(
-    "observation",
-    StringParam,
-  );
-
-  useEffect(() => {
-    if (
-      view === "showTree" &&
-      item.objectType === AnnotationQueueObjectType.OBSERVATION
-    ) {
-      setCurrentObservationId(item.objectId);
-    } else setCurrentObservationId(undefined);
-  }, [view, item, setCurrentObservationId]);
 
   if (!data) return <div className="p-3">Loading...</div>;
 
-  let isValidObservationId = false;
-
-  if (
-    currentObservationId &&
-    data.observations.some(
-      ({ id }: { id: string }) => id === currentObservationId,
-    )
-  ) {
-    isValidObservationId = true;
-  }
-
-  const leftPanel =
-    view === "hideTree" ? (
-      <div className="flex h-full flex-col overflow-y-auto pl-4">
-        {item.objectType === AnnotationQueueObjectType.TRACE ? (
-          <TracePreview
-            key={data.id}
-            trace={data}
-            scores={data.scores}
-            observations={data.observations}
-            viewType="focused"
-          />
-        ) : (
-          <ObservationPreview
-            observations={data.observations}
-            scores={data.scores}
-            projectId={item.projectId}
-            currentObservationId={item.objectId}
-            traceId={traceId}
-            viewType="focused"
-          />
-        )}
-      </div>
-    ) : (
-      <div className="flex h-full flex-col overflow-y-auto">
-        <Trace
-          key={data.id}
-          trace={data}
-          scores={data.scores}
-          projectId={data.projectId}
-          observations={data.observations}
-          viewType="focused"
-          isValidObservationId={isValidObservationId}
-        />
-      </div>
-    );
+  const leftPanel = (
+    <Trace
+      key={data.id}
+      trace={data}
+      scores={data.scores}
+      corrections={data.corrections}
+      projectId={data.projectId}
+      observations={data.observations}
+      context="annotation"
+      header={{
+        variant: "page",
+        headerProps: { title: traceId, itemType: "TRACE" },
+      }}
+    />
+  );
 
   const rightPanel = (
     <AnnotationDrawerSection
       item={item}
+      isV4={isV4}
       scoreTarget={{
         type: "trace",
         traceId: traceId,
@@ -101,6 +55,7 @@ export const TraceAnnotationProcessor: React.FC<
       scores={data?.scores ?? []}
       configs={configs}
       environment={data?.environment}
+      commentFlushRef={commentFlushRef}
     />
   );
 

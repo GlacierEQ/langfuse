@@ -1,18 +1,22 @@
 import { Card } from "@/src/components/ui/card";
-import useSessionStorage from "@/src/components/useSessionStorage";
-import { AnnotateDrawerContent } from "@/src/features/scores/components/AnnotateDrawerContent";
-import { type ScoreTarget } from "@/src/features/scores/types";
+import { Badge } from "@/src/components/design-system/Badge/Badge";
+import { ScoreBadge } from "@/src/components/ScoreBadge/ScoreBadge";
+import { ScoreTag, scoreLevelFromScore } from "@/src/components/ScoreTag";
+import { selectReadOnlyItemScores } from "@/src/features/annotation-queues/lib/readOnlyItemScores";
+import { AnnotationForm } from "@/src/features/scores/components/AnnotationForm";
+import type {
+  AnnotationCommentFlush,
+  ScoreTarget,
+} from "@/src/features/scores/types";
 import {
   type AnnotationQueueItem,
-  type APIScoreV2,
+  type ScoreDomain,
   isPresent,
-  type ValidatedScoreConfig,
+  type ScoreConfigDomain,
 } from "@langfuse/shared";
-import { TriangleAlertIcon } from "lucide-react";
+import { TriangleAlertIcon } from "@langfuse/icons";
 import { useSession } from "next-auth/react";
-import { useRouter } from "next/router";
-import { useMemo, useState } from "react";
-import { CommentsSection } from "./CommentsSection";
+import { type WithStringifiedMetadata } from "@/src/utils/clientSideDomainTypes";
 
 interface AnnotationDrawerSectionProps {
   item: AnnotationQueueItem & {
@@ -20,77 +24,89 @@ interface AnnotationDrawerSectionProps {
     lockedByUser: { name: string | null | undefined } | null;
   };
   scoreTarget: ScoreTarget;
-  scores: APIScoreV2[];
-  configs: ValidatedScoreConfig[];
+  scores: WithStringifiedMetadata<ScoreDomain>[];
+  configs: ScoreConfigDomain[];
   environment?: string;
+  isV4: boolean;
+  commentFlushRef?: React.Ref<AnnotationCommentFlush>;
 }
 
 export const AnnotationDrawerSection: React.FC<
   AnnotationDrawerSectionProps
-> = ({ item, scoreTarget, scores, configs, environment }) => {
-  const router = useRouter();
+> = ({
+  item,
+  scoreTarget,
+  scores,
+  configs,
+  environment,
+  isV4,
+  commentFlushRef,
+}) => {
   const session = useSession();
-  const projectId = router.query.projectId as string;
-  const [showSaving, setShowSaving] = useState(false);
-  const [showComments, setShowComments] = useSessionStorage(
-    `annotationQueueShowComments-${projectId}`,
-    false,
-  );
 
   const isLockedByOtherUser = item.lockedByUserId !== session.data?.user?.id;
-
-  const emptySelectedConfigIds = useMemo(() => {
-    return configs.map((c) => c.id);
-  }, [configs]);
-
-  const handleSavingChange = (saving: boolean) => {
-    setShowSaving(saving);
-  };
+  const readOnlyScores = selectReadOnlyItemScores(scores, scoreTarget, configs);
 
   return (
-    <Card className="col-span-2 flex h-full flex-col overflow-hidden">
-      <div className="grid h-full w-full grid-cols-1 grid-rows-[minmax(auto,1fr),minmax(min-content,auto)] justify-between">
-        <div className="w-full overflow-auto">
-          <AnnotateDrawerContent
-            key={"annotation-drawer-content" + item.objectId}
-            scoreTarget={scoreTarget}
-            scores={scores}
-            configs={configs}
-            emptySelectedConfigIds={emptySelectedConfigIds}
-            setEmptySelectedConfigIds={() => {}}
-            projectId={item.projectId}
-            analyticsData={{
-              type: scoreTarget.type,
-              source: "AnnotationQueue",
-            }}
-            isSelectHidden
-            queueId={item.queueId}
-            showSaving={showSaving}
-            setShowSaving={handleSavingChange}
-            environment={environment}
-            actionButtons={
-              isLockedByOtherUser && isPresent(item.lockedByUser?.name) ? (
-                <div className="flex items-center justify-center rounded-sm border border-dark-red bg-light-red p-1">
-                  <TriangleAlertIcon className="mr-1 h-4 w-4 text-dark-red" />
-                  <span className="text-xs text-dark-red">
-                    Currently edited by {item.lockedByUser.name}
-                  </span>
-                </div>
-              ) : undefined
-            }
-            isDrawerOpen={true}
-          />
-        </div>
-        <div className="relative max-h-64 overflow-auto">
-          <CommentsSection
-            projectId={item.projectId}
-            objectId={item.objectId}
-            objectType={item.objectType}
-            showComments={showComments}
-            onToggleComments={setShowComments}
-          />
-        </div>
-      </div>
+    <Card className="col-span-2 flex h-full flex-col overflow-y-auto border-none p-3 [--annotation-surface:var(--card)]">
+      <AnnotationForm
+        key={"annotation-drawer-content" + item.objectId}
+        scoreTarget={scoreTarget}
+        serverScores={scores}
+        configSelection={{ mode: "fixed", configs }}
+        scoreMetadata={{
+          projectId: item.projectId,
+          queueId: item.queueId,
+          environment,
+        }}
+        analyticsData={{
+          type: scoreTarget.type,
+          source: "AnnotationQueue",
+          isV4,
+        }}
+        commentFlushRef={commentFlushRef}
+        actionButtons={
+          isLockedByOtherUser && isPresent(item.lockedByUser?.name) ? (
+            <div className="border-dark-red bg-light-red flex items-center justify-center rounded-sm border p-1">
+              <TriangleAlertIcon
+                size="base"
+                __rawClassName="text-dark-red mr-1"
+              />
+              <span className="text-dark-red text-xs">
+                Currently edited by {item.lockedByUser.name}
+              </span>
+            </div>
+          ) : undefined
+        }
+      />
+      {readOnlyScores.length > 0 ? (
+        <section
+          aria-label="Other scores"
+          className="mt-4 flex flex-col gap-2 border-t pt-3"
+        >
+          <h2 className="text-sm font-bold">Other scores</h2>
+          <p className="text-muted-foreground text-xs">
+            Eval, API, and annotation scores outside this queue. Read-only.
+          </p>
+          <ul className="ph-no-capture flex flex-col gap-2">
+            {readOnlyScores.map((score) => (
+              <li
+                key={score.id}
+                className="flex min-w-0 flex-wrap items-center gap-1"
+              >
+                <ScoreTag level={scoreLevelFromScore(score)} />
+                <ScoreBadge name={score.name} scores={[score]} />
+                <Badge
+                  color="outline"
+                  size="md"
+                  label="Source"
+                  text={score.source}
+                />
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
     </Card>
   );
 };

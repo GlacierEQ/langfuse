@@ -1,14 +1,22 @@
 {
-  "install": "cp .env.dev.example .env && pnpm i",
+  "$schema": "https://www.cursor.com/schemas/environment.schema.json",
+  "name": "langfuse",
+  "user": "ubuntu",
   "build": {
-    "context": ".",
-    "dockerfile": "Dockerfile"
+    "dockerfile": "Dockerfile",
+    "context": ".."
   },
-  "start": "sudo service docker start",
-  "terminals": [
+  "install": "bash scripts/agents/setup-cursor-cloud.sh",
+  "start": "bash scripts/agents/start-cursor-cloud.sh",
+  "ports": [
     {
-      "name": "dev server",
-      "command": "pnpm run dx-f"
+      "name": "Langfuse web",
+      "port": 3000
+    },
+    {
+      "name": "Langfuse worker health",
+      "port": 3030
     }
-  ]
+  ],
+  "agentCanUpdateSnapshot": false
 }

@@ -8,7 +8,7 @@ import {
   type ActionCreate,
   type ActionDomain,
 } from "@langfuse/shared";
-import { z } from "zod/v4";
+import { z } from "zod";
 
 // Define the form schema for Slack actions
 const SlackActionFormSchema = z.object({
@@ -19,11 +19,9 @@ const SlackActionFormSchema = z.object({
   }),
 });
 
-type SlackActionFormData = z.infer<typeof SlackActionFormSchema>;
+export type SlackActionFormData = z.infer<typeof SlackActionFormSchema>;
 
-export class SlackActionHandler
-  implements BaseActionHandler<SlackActionFormData>
-{
+export class SlackActionHandler implements BaseActionHandler<SlackActionFormData> {
   actionType = "SLACK" as const;
 
   getDefaultValues(automation?: AutomationDomain): SlackActionFormData {

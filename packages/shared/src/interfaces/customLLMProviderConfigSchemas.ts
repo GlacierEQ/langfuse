@@ -1,21 +1,117 @@
-import { z } from "zod/v4";
+import { z } from "zod";
+import {
+  STORAGE_ROLE_ARN_INVALID_MESSAGE,
+  STORAGE_ROLE_ARN_REGEX,
+} from "../domain/storage-role-auth";
 
 // Sentinel value for Bedrock default credential provider chain
 export const BEDROCK_USE_DEFAULT_CREDENTIALS =
   "__BEDROCK_DEFAULT_CREDENTIALS__";
 
-export const BedrockConfigSchema = z.object({ region: z.string() });
+// Sentinel value for Vertex AI default credential provider chain (ADC)
+export const VERTEXAI_USE_DEFAULT_CREDENTIALS =
+  "__VERTEXAI_DEFAULT_CREDENTIALS__";
+
+// Sentinel the blob-storage form sends as the GCS secret to request the
+// deployment's default credentials (ADC) instead of a service account key.
+// Never persisted: a keyless GCS integration stores secretAccessKey = null.
+export const GCS_USE_DEFAULT_CREDENTIALS = "__GCS_DEFAULT_CREDENTIALS__";
+
+export const BedrockConfigSchema = z.object({
+  region: z.string(),
+  // Settings per custom model, keyed by the custom model name. `modelFamily`
+  // marks models whose id does not reveal an Anthropic model, such as
+  // application inference profile ARNs, so the AI SDK uses Anthropic request
+  // features for them.
+  customModelConfig: z
+    .record(z.string(), z.object({ modelFamily: z.literal("anthropic") }))
+    .optional(),
+});
 export type BedrockConfig = z.infer<typeof BedrockConfigSchema>;
 
-export const BedrockCredentialSchema = z
+export const LLMConnectionConfigValueSchema = z.union([
+  z.string(),
+  z.boolean(),
+  z.record(z.string(), z.record(z.string(), z.string())),
+]);
+export const LLMConnectionConfigSchema = z.record(
+  z.string(),
+  LLMConnectionConfigValueSchema,
+);
+export type LLMConnectionConfig = z.infer<typeof LLMConnectionConfigSchema>;
+
+export const OpenAIConfigSchema = z
   .object({
-    accessKeyId: z.string(),
-    secretAccessKey: z.string(),
+    useResponsesApi: z.boolean().default(false),
   })
-  .optional();
+  .strict();
+export type OpenAIConfig = z.infer<typeof OpenAIConfigSchema>;
+
+export const BedrockAccessKeysSchema = z
+  .object({
+    accessKeyId: z.string().min(1),
+    secretAccessKey: z.string().min(1),
+  })
+  .strict();
+export type BedrockAccessKeys = z.infer<typeof BedrockAccessKeysSchema>;
+
+export const BedrockApiKeySchema = z
+  .object({
+    apiKey: z.string().min(1),
+  })
+  .strict();
+export type BedrockApiKey = z.infer<typeof BedrockApiKeySchema>;
+
+export const BedrockCredentialSchema = z.union([
+  BedrockAccessKeysSchema,
+  BedrockApiKeySchema,
+]);
 export type BedrockCredential = z.infer<typeof BedrockCredentialSchema>;
 
-export const VertexAIConfigSchema = z.object({ location: z.string() });
+// Not part of BedrockCredentialSchema: only connections created by an entitled
+// organization may store a role, so every other path keeps rejecting it.
+export const BedrockIamRoleSchema = z
+  .object({
+    roleArn: z
+      .string()
+      .regex(STORAGE_ROLE_ARN_REGEX, STORAGE_ROLE_ARN_INVALID_MESSAGE),
+  })
+  .strict();
+export type BedrockIamRole = z.infer<typeof BedrockIamRoleSchema>;
+
+export function parseBedrockIamRole(secretKey: string): BedrockIamRole | null {
+  try {
+    const parsed = BedrockIamRoleSchema.safeParse(JSON.parse(secretKey));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+export const BEDROCK_ROLE_ACTIONS = [
+  "bedrock:InvokeModel",
+  "bedrock:InvokeModelWithResponseStream",
+] as const;
+
+// Also the session policy of every assumed-role session, so the role is
+// limited to model invocation even if the customer grants it more.
+export const BEDROCK_ROLE_PERMISSION_POLICY = {
+  Version: "2012-10-17",
+  Statement: [
+    {
+      Effect: "Allow",
+      Action: [...BEDROCK_ROLE_ACTIONS],
+      Resource: "*",
+    },
+  ],
+};
+
+export const VertexAIConfigSchema = z
+  .object({
+    location: z.string().optional(),
+  })
+  .strict();
+
 export type VertexAIConfig = z.infer<typeof VertexAIConfigSchema>;
 
 export const GCPServiceAccountKeySchema = z.object({
@@ -32,4 +128,3 @@ export const GCPServiceAccountKeySchema = z.object({
 });
 
 export type GCPServiceAccountKey = z.infer<typeof GCPServiceAccountKeySchema>;
-export default GCPServiceAccountKeySchema;

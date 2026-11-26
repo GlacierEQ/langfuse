@@ -1,56 +1,63 @@
-import { Alert, AlertDescription, AlertTitle } from "@/src/components/ui/alert";
-import { AlertCircle } from "lucide-react";
-import { useHasEntitlement } from "@/src/features/entitlements/hooks";
+import { Banner } from "@/src/components/design-system/Banner/Banner";
 import Header from "@/src/components/layouts/header";
+import { useHasEntitlement } from "@/src/features/entitlements/hooks";
+import { useHasOrganizationAccess } from "@/src/features/rbac/utils/checkOrganizationAccess";
+import { VerifiedDomainsSettings } from "@/src/ee/features/verified-domains/components/VerifiedDomainsSettings";
+import { ConnectedSsoConfigsTable } from "./SsoConfigsTable/ConnectedSsoConfigsTable";
 
-export const SSOSettings = () => {
+export const SSOSettings = ({ orgId }: { orgId: string }) => {
   const hasEntitlement = useHasEntitlement("cloud-multi-tenant-sso");
+  const hasAccess = useHasOrganizationAccess({
+    organizationId: orgId,
+    scope: "organization:update",
+  });
 
-  const commonContent = (
+  const heading = (
     <>
       <Header title="SSO Configuration" />
-      <p className="mb-4 text-sm text-muted-foreground">
-        Configure Single Sign-On (SSO) for your organization. SSO allows your
-        team to use your existing identity provider for authentication, e.g.
-        Okta, AzureAD/EntraID. Alternatively, you can enforce the use of a
-        public provider such as Google, GitHub and Microsoft.
+      <p className="text-muted-foreground mb-4 text-sm">
+        Configure Single Sign-On per verified domain. Once active, every user
+        signing in with that domain is redirected to your identity provider.
       </p>
     </>
   );
 
   if (!hasEntitlement) {
     return (
-      <div>
-        {commonContent}
-        <Alert>
-          <AlertCircle className="h-4 w-4" />
-          <AlertTitle>Not available</AlertTitle>
-          <AlertDescription>
-            Enterprise SSO and SSO Enforcement are not available on your plan.
-            Please upgrade to access this feature.
-          </AlertDescription>
-        </Alert>
+      <div className="space-y-8">
+        <VerifiedDomainsSettings orgId={orgId} />
+        <div>
+          {heading}
+          <Banner title="Not available">
+            Enterprise SSO is not available on your plan. Please upgrade to
+            access this feature.
+          </Banner>
+        </div>
+      </div>
+    );
+  }
+
+  if (!hasAccess) {
+    return (
+      <div className="space-y-8">
+        <VerifiedDomainsSettings orgId={orgId} />
+        <div>
+          {heading}
+          <Banner title="Access denied">
+            You do not have permission to configure SSO for this organization.
+          </Banner>
+        </div>
       </div>
     );
   }
 
   return (
-    <div>
-      {commonContent}
-      <Alert>
-        <AlertCircle className="h-4 w-4" />
-        <AlertTitle>Contact Langfuse Support</AlertTitle>
-        <AlertDescription>
-          To set up or change your SSO configuration, please reach out to{" "}
-          <a
-            href="mailto:support@langfuse.com"
-            className="font-medium underline underline-offset-4"
-          >
-            support@langfuse.com
-          </a>
-          .
-        </AlertDescription>
-      </Alert>
+    <div className="space-y-8">
+      <VerifiedDomainsSettings orgId={orgId} />
+      <div className="space-y-6">
+        {heading}
+        <ConnectedSsoConfigsTable orgId={orgId} />
+      </div>
     </div>
   );
 };

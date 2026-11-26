@@ -1,15 +1,22 @@
 import { type NextApiRequest, type NextApiResponse } from "next";
-import { z } from "zod/v4";
+import { z } from "zod";
 import {
+  CodeEvalExecutionQueue,
+  EvalExecutionQueue,
+  LLMAsJudgeExecutionQueue,
+  TopicsTraceQueue,
+  SecondaryEvalExecutionQueue,
+  SecondaryIngestionQueue,
   logger,
   QueueName,
   getQueue,
   IngestionQueue,
   TraceUpsertQueue,
   IngestionEvent,
+  OtelIngestionQueue,
+  SecondaryOtelIngestionQueue,
 } from "@langfuse/shared/src/server";
 import { AdminApiAuthService } from "@/src/ee/features/admin-api/server/adminApiAuth";
-
 /* 
 This API route is used by Langfuse Cloud to retry failed bullmq jobs.
 */
@@ -52,34 +59,84 @@ export default async function handler(
       return;
     }
 
-    if (!AdminApiAuthService.handleAdminAuth(req, res, false)) {
-      return;
-    }
-
-    const body = ManageBullBody.safeParse(req.body);
-
-    if (!body.success) {
-      res.status(400).json({ error: body.error });
+    if (
+      !AdminApiAuthService.handleAdminAuth(req, res, {
+        isAllowedOnLangfuseCloud: true,
+      })
+    ) {
       return;
     }
 
     if (req.method === "GET") {
-      const queues: string[] = Object.values(QueueName);
-      queues.push(...IngestionQueue.getShardNames());
-      queues.push(...TraceUpsertQueue.getShardNames());
+      const queues = Array.from(
+        new Set([
+          ...Object.values(QueueName),
+          ...IngestionQueue.getShardNames(),
+          ...SecondaryIngestionQueue.getShardNames(),
+          ...EvalExecutionQueue.getShardNames(),
+          ...SecondaryEvalExecutionQueue.getShardNames(),
+          ...LLMAsJudgeExecutionQueue.getShardNames(),
+          ...TopicsTraceQueue.getShardNames(),
+          ...CodeEvalExecutionQueue.getShardNames(),
+          ...TraceUpsertQueue.getShardNames(),
+          ...OtelIngestionQueue.getShardNames(),
+          ...SecondaryOtelIngestionQueue.getShardNames(),
+        ]),
+      );
       const queueCounts = await Promise.all(
         queues.map(async (queueName) => {
           try {
             let queue;
             if (queueName.startsWith(QueueName.IngestionQueue)) {
               queue = IngestionQueue.getInstance({ shardName: queueName });
+            } else if (
+              queueName.startsWith(QueueName.IngestionSecondaryQueue)
+            ) {
+              queue = SecondaryIngestionQueue.getInstance({
+                shardName: queueName,
+              });
+            } else if (queueName.startsWith(QueueName.EvaluationExecution)) {
+              queue = EvalExecutionQueue.getInstance({ shardName: queueName });
+            } else if (
+              queueName.startsWith(QueueName.EvaluationExecutionSecondaryQueue)
+            ) {
+              queue = SecondaryEvalExecutionQueue.getInstance({
+                shardName: queueName,
+              });
+            } else if (queueName.startsWith(QueueName.TopicsTrace)) {
+              queue = TopicsTraceQueue.getInstance({ shardName: queueName });
+            } else if (queueName.startsWith(QueueName.LLMAsJudgeExecution)) {
+              queue = LLMAsJudgeExecutionQueue.getInstance({
+                shardName: queueName,
+              });
+            } else if (queueName.startsWith(QueueName.CodeEvalExecution)) {
+              queue = CodeEvalExecutionQueue.getInstance({
+                shardName: queueName,
+              });
             } else if (queueName.startsWith(QueueName.TraceUpsert)) {
               queue = TraceUpsertQueue.getInstance({ shardName: queueName });
+            } else if (
+              queueName.startsWith(QueueName.OtelIngestionSecondaryQueue)
+            ) {
+              queue = SecondaryOtelIngestionQueue.getInstance({
+                shardName: queueName,
+              });
+            } else if (queueName.startsWith(QueueName.OtelIngestionQueue)) {
+              queue = OtelIngestionQueue.getInstance({ shardName: queueName });
             } else {
               queue = getQueue(
                 queueName as Exclude<
                   QueueName,
-                  QueueName.IngestionQueue | QueueName.TraceUpsert
+                  | QueueName.IngestionQueue
+                  | QueueName.IngestionSecondaryQueue
+                  | QueueName.EvaluationExecution
+                  | QueueName.EvaluationExecutionSecondaryQueue
+                  | QueueName.LLMAsJudgeExecution
+                  | QueueName.TopicsTrace
+                  | QueueName.CodeEvalExecution
+                  | QueueName.TraceUpsert
+                  | QueueName.OtelIngestionQueue
+                  | QueueName.OtelIngestionSecondaryQueue
                 >,
               );
             }
@@ -94,6 +151,13 @@ export default async function handler(
       return res.status(200).json(queueCounts);
     }
 
+    const body = ManageBullBody.safeParse(req.body);
+
+    if (!body.success) {
+      res.status(400).json({ error: body.error });
+      return;
+    }
+
     if (req.method === "POST" && body.data.action === "remove") {
       logger.info(
         `Removing jobs for queues ${body.data.queueNames.join(", ")}`,
@@ -103,13 +167,50 @@ export default async function handler(
         let queue;
         if (queueName.startsWith(QueueName.IngestionQueue)) {
           queue = IngestionQueue.getInstance({ shardName: queueName });
+        } else if (queueName.startsWith(QueueName.IngestionSecondaryQueue)) {
+          queue = SecondaryIngestionQueue.getInstance({ shardName: queueName });
+        } else if (queueName.startsWith(QueueName.EvaluationExecution)) {
+          queue = EvalExecutionQueue.getInstance({ shardName: queueName });
+        } else if (
+          queueName.startsWith(QueueName.EvaluationExecutionSecondaryQueue)
+        ) {
+          queue = SecondaryEvalExecutionQueue.getInstance({
+            shardName: queueName,
+          });
+        } else if (queueName.startsWith(QueueName.TopicsTrace)) {
+          queue = TopicsTraceQueue.getInstance({ shardName: queueName });
+        } else if (queueName.startsWith(QueueName.LLMAsJudgeExecution)) {
+          queue = LLMAsJudgeExecutionQueue.getInstance({
+            shardName: queueName,
+          });
+        } else if (queueName.startsWith(QueueName.CodeEvalExecution)) {
+          queue = CodeEvalExecutionQueue.getInstance({
+            shardName: queueName,
+          });
         } else if (queueName.startsWith(QueueName.TraceUpsert)) {
           queue = TraceUpsertQueue.getInstance({ shardName: queueName });
+        } else if (
+          queueName.startsWith(QueueName.OtelIngestionSecondaryQueue)
+        ) {
+          queue = SecondaryOtelIngestionQueue.getInstance({
+            shardName: queueName,
+          });
+        } else if (queueName.startsWith(QueueName.OtelIngestionQueue)) {
+          queue = OtelIngestionQueue.getInstance({ shardName: queueName });
         } else {
           queue = getQueue(
             queueName as Exclude<
               QueueName,
-              QueueName.IngestionQueue | QueueName.TraceUpsert
+              | QueueName.IngestionQueue
+              | QueueName.IngestionSecondaryQueue
+              | QueueName.EvaluationExecution
+              | QueueName.EvaluationExecutionSecondaryQueue
+              | QueueName.LLMAsJudgeExecution
+              | QueueName.TopicsTrace
+              | QueueName.CodeEvalExecution
+              | QueueName.TraceUpsert
+              | QueueName.OtelIngestionQueue
+              | QueueName.OtelIngestionSecondaryQueue
             >,
           );
         }
@@ -150,13 +251,50 @@ export default async function handler(
         let queue;
         if (queueName.startsWith(QueueName.IngestionQueue)) {
           queue = IngestionQueue.getInstance({ shardName: queueName });
+        } else if (queueName.startsWith(QueueName.IngestionSecondaryQueue)) {
+          queue = SecondaryIngestionQueue.getInstance({ shardName: queueName });
+        } else if (queueName.startsWith(QueueName.EvaluationExecution)) {
+          queue = EvalExecutionQueue.getInstance({ shardName: queueName });
+        } else if (
+          queueName.startsWith(QueueName.EvaluationExecutionSecondaryQueue)
+        ) {
+          queue = SecondaryEvalExecutionQueue.getInstance({
+            shardName: queueName,
+          });
+        } else if (queueName.startsWith(QueueName.TopicsTrace)) {
+          queue = TopicsTraceQueue.getInstance({ shardName: queueName });
+        } else if (queueName.startsWith(QueueName.LLMAsJudgeExecution)) {
+          queue = LLMAsJudgeExecutionQueue.getInstance({
+            shardName: queueName,
+          });
+        } else if (queueName.startsWith(QueueName.CodeEvalExecution)) {
+          queue = CodeEvalExecutionQueue.getInstance({
+            shardName: queueName,
+          });
         } else if (queueName.startsWith(QueueName.TraceUpsert)) {
           queue = TraceUpsertQueue.getInstance({ shardName: queueName });
+        } else if (
+          queueName.startsWith(QueueName.OtelIngestionSecondaryQueue)
+        ) {
+          queue = SecondaryOtelIngestionQueue.getInstance({
+            shardName: queueName,
+          });
+        } else if (queueName.startsWith(QueueName.OtelIngestionQueue)) {
+          queue = OtelIngestionQueue.getInstance({ shardName: queueName });
         } else {
           queue = getQueue(
             queueName as Exclude<
               QueueName,
-              QueueName.IngestionQueue | QueueName.TraceUpsert
+              | QueueName.IngestionQueue
+              | QueueName.IngestionSecondaryQueue
+              | QueueName.EvaluationExecution
+              | QueueName.EvaluationExecutionSecondaryQueue
+              | QueueName.LLMAsJudgeExecution
+              | QueueName.TopicsTrace
+              | QueueName.CodeEvalExecution
+              | QueueName.TraceUpsert
+              | QueueName.OtelIngestionQueue
+              | QueueName.OtelIngestionSecondaryQueue
             >,
           );
         }

@@ -1,32 +1,48 @@
-import { DatasetStatus, Prisma } from "@langfuse/shared";
-import { prisma } from "@langfuse/shared/src/db";
+/* eslint-disable no-nested-ternary */
+import {
+  asRecord,
+  convertEventRecordToObservationForEval,
+  DatasetItemDomain,
+  Prisma,
+  validateDatasetItem,
+  normalizeDatasetItemInput,
+} from "@langfuse/shared";
 import {
   ChatMessage,
+  compileLangfuseMediaMessages,
+  convertDateToClickhouseDateTime,
+  createLLMOutput,
+  createLLMToolSet,
+  createUnknownSdkIngestionAttribution,
+  createDatasetItemFilterState,
   DatasetRunItemUpsertQueue,
   eventTypes,
   ExperimentCreateEventSchema,
+  generateLLMText,
+  getDatasetItems,
   IngestionEventType,
+  LangfuseInternalTraceEnvironment,
   logger,
+  mapLegacyLLMCompletionParams,
   processEventBatch,
-  PROMPT_EXPERIMENT_ENVIRONMENT,
   queryClickhouse,
   QueueJobs,
   redis,
+  TraceSinkParams,
 } from "@langfuse/shared/src/server";
 import { v4 } from "uuid";
-import z from "zod/v4";
+import z from "zod";
 import {
-  generateUnifiedTraceId,
   parseDatasetItemInput,
   replaceVariablesInPrompt,
-  shouldCreateTrace,
-  TraceExecutionSource,
   validateAndSetupExperiment,
-  validateDatasetItem,
+  type PromptExperimentConfig,
 } from "./utils";
-import { backOff } from "exponential-backoff";
-import { callLLM } from "../utils";
+
 import { randomUUID } from "crypto";
+import { createW3CTraceId } from "../utils/utilities";
+import { scheduleExperimentObservationEvals } from "./scheduleExperimentEvals";
+import { createInternalEventsWriter } from "../internal-tracing/createInternalEventsWriter";
 
 async function getExistingRunItemDatasetItemIds(
   projectId: string,
@@ -35,7 +51,7 @@ async function getExistingRunItemDatasetItemIds(
 ): Promise<Set<string>> {
   const query = `
   SELECT dataset_item_id as id
-  FROM dataset_run_items
+  FROM dataset_run_items_rmt
   WHERE project_id = {projectId: String}
   AND dataset_id = {datasetId: String}
   AND dataset_run_id = {runId: String}
@@ -48,12 +64,7 @@ async function getExistingRunItemDatasetItemIds(
       runId,
       datasetId,
     },
-    tags: {
-      feature: "dataset-run-item",
-      type: "read",
-      kind: "list",
-      projectId,
-    },
+    tags: { projectId },
   });
 
   return new Set(rows.map((row) => row.id));
@@ -61,11 +72,11 @@ async function getExistingRunItemDatasetItemIds(
 
 async function processItem(
   projectId: string,
-  datasetItem: any,
-  config: any,
+  datasetItem: DatasetItemDomain & { input: Prisma.JsonObject },
+  config: PromptExperimentConfig,
 ): Promise<{ success: boolean }> {
   // Use unified trace ID to avoid creating duplicate traces between PostgreSQL and ClickHouse
-  const newTraceId = generateUnifiedTraceId(config.runId, datasetItem.id);
+  const newTraceId = createW3CTraceId(`${config.runId}-${datasetItem.id}`);
   const runItemId = v4();
   const timestamp = new Date().toISOString();
 
@@ -78,28 +89,26 @@ async function processItem(
       traceId: newTraceId,
       observationId: null,
       error: null,
-      input: datasetItem.input,
-      expectedOutput: datasetItem.expectedOutput,
       createdAt: timestamp,
       datasetId: datasetItem.datasetId,
       runId: config.runId,
       datasetItemId: datasetItem.id,
+      datasetVersion: datasetItem.validFrom.toISOString(),
     },
   };
 
-  const ingestionResult = await processEventBatch(
-    [event],
-    {
-      validKey: true,
-      scope: {
-        projectId: config.projectId,
-        accessLevel: "project" as const,
-      },
+  const auth = {
+    validKey: true as const,
+    scope: {
+      projectId: config.projectId,
+      accessLevel: "project" as const,
     },
-    {
-      isLangfuseInternal: true,
-    },
-  );
+  };
+
+  const ingestionResult = await processEventBatch([event], auth, {
+    isLangfuseInternal: true,
+    attribution: createUnknownSdkIngestionAttribution({ authCheck: auth }),
+  });
 
   if (ingestionResult.errors.length > 0) {
     const error = ingestionResult.errors[0];
@@ -113,16 +122,14 @@ async function processItem(
    * LLM MODEL CALL *
    ********************/
 
-  if (shouldCreateTrace(TraceExecutionSource.CLICKHOUSE)) {
-    const llmResult = await processLLMCall(
-      runItemId,
-      newTraceId,
-      datasetItem,
-      config,
-    );
+  const llmResult = await processLLMCall(
+    runItemId,
+    newTraceId,
+    datasetItem,
+    config,
+  );
 
-    if (!llmResult.success) return { success: false };
-  }
+  if (!llmResult.success) return { success: false };
 
   /********************
    * ASYNC RUN ITEM EVAL *
@@ -135,6 +142,7 @@ async function processItem(
         payload: {
           projectId,
           datasetItemId: datasetItem.id,
+          datasetItemValidFrom: datasetItem.validFrom,
           traceId: newTraceId,
         },
         id: randomUUID(),
@@ -150,8 +158,8 @@ async function processItem(
 async function processLLMCall(
   runItemId: string,
   traceId: string,
-  datasetItem: any,
-  config: any,
+  datasetItem: DatasetItemDomain & { input: Prisma.JsonObject },
+  config: PromptExperimentConfig,
 ): Promise<{ success: boolean }> {
   let messages: ChatMessage[] = [];
   // Extract and replace variables in prompt
@@ -169,35 +177,69 @@ async function processLLMCall(
     );
     return { success: false };
   }
-
-  const traceParams = {
-    environment: PROMPT_EXPERIMENT_ENVIRONMENT,
+  const traceSinkParams: TraceSinkParams = {
+    environment: LangfuseInternalTraceEnvironment.PromptExperiments,
     traceName: `dataset-run-item-${runItemId.slice(0, 5)}`,
     traceId,
-    projectId: config.projectId,
-    authCheck: {
-      validKey: true as const,
-      scope: {
-        projectId: config.projectId,
-        accessLevel: "project",
-      } as any,
+    targetProjectId: config.projectId, // ingest to user project
+    metadata: {
+      dataset_id: datasetItem.datasetId,
+      dataset_item_id: datasetItem.id,
+      structured_output_schema: config.structuredOutputSchema,
+      experiment_name: config.experimentName,
+      experiment_run_name: config.experimentRunName,
     },
+    prompt: config.prompt,
+    eventsWriter: createInternalEventsWriter({
+      experimentContext: {
+        id: config.runId,
+        name: config.datasetRun.name,
+        metadata: asRecord(config.datasetRun.metadata),
+        description: config.datasetRun.description,
+        datasetId: datasetItem.datasetId,
+        itemId: datasetItem.id,
+        itemVersion: convertDateToClickhouseDateTime(datasetItem.validFrom),
+        itemExpectedOutput: datasetItem.expectedOutput,
+        itemMetadata: asRecord(datasetItem.metadata),
+      },
+      onRootEventRecordReady: async (rootEventRecord) => {
+        await scheduleExperimentObservationEvals({
+          observation: convertEventRecordToObservationForEval(rootEventRecord),
+        });
+      },
+    }),
   };
 
-  await backOff(
-    async () =>
-      await callLLM(
-        config.validatedApiKey,
-        messages,
-        config.model_params,
-        config.provider,
-        config.model,
-        traceParams,
-      ),
-    {
-      numOfAttempts: 1, // Turn off retries as Langchain handles this
+  const llmParams = mapLegacyLLMCompletionParams({
+    connection: config.validatedApiKey,
+    messages,
+    modelParams: {
+      provider: config.provider,
+      model: config.model,
+      adapter: config.validatedApiKey.adapter,
+      ...config.model_params,
     },
-  );
+  });
+  const { providerMessages, traceMessages } =
+    await compileLangfuseMediaMessages({
+      projectId: config.projectId,
+      messages,
+      adapter: config.validatedApiKey.adapter,
+    });
+
+  await generateLLMText({
+    ...llmParams,
+    messages: providerMessages,
+    traceInput: traceMessages,
+    maxRetries: 1,
+    // Setup rejects the unsupported tools + structured-output combination.
+    ...(config.structuredOutputSchema
+      ? { output: createLLMOutput(config.structuredOutputSchema) }
+      : config.tools.length > 0
+        ? { tools: createLLMToolSet(config.tools) }
+        : {}),
+    trace: traceSinkParams,
+  }).catch(() => undefined); // catch errors and do not retry
 
   return { success: true };
 }
@@ -206,28 +248,35 @@ async function getItemsToProcess(
   projectId: string,
   datasetId: string,
   runId: string,
-  config: any,
+  config: PromptExperimentConfig,
 ) {
-  // Fetch all dataset items
-  const datasetItems = await prisma.datasetItem.findMany({
-    where: {
-      datasetId,
-      projectId,
-      status: DatasetStatus.ACTIVE,
-    },
-    orderBy: [{ createdAt: "desc" }, { id: "asc" }],
+  // Fetch all dataset items at the specified version (if provided)
+  const datasetItems = await getDatasetItems({
+    projectId,
+    filterState: createDatasetItemFilterState({
+      datasetIds: [datasetId],
+      status: "ACTIVE",
+    }),
+    version: config.datasetVersion,
+    includeIO: true,
   });
 
   // Filter and validate dataset items
   const validatedDatasetItems = datasetItems
     .filter(({ input }) => validateDatasetItem(input, config.allVariables))
-    .map((datasetItem) => ({
-      ...datasetItem,
-      input: parseDatasetItemInput(
-        datasetItem.input as Prisma.JsonObject,
+    .map((datasetItem) => {
+      // Normalize string inputs to object format for single-variable prompts
+      const normalizedInput = normalizeDatasetItemInput(
+        datasetItem.input,
         config.allVariables,
-      ),
-    }));
+      );
+
+      return {
+        ...datasetItem,
+        status: datasetItem.status ?? "ACTIVE",
+        input: parseDatasetItemInput(normalizedInput, config.allVariables),
+      };
+    });
 
   if (!validatedDatasetItems.length) {
     logger.info(
@@ -272,7 +321,7 @@ export const createExperimentJobClickhouse = async ({
    * INPUT VALIDATION *
    ********************/
 
-  let experimentConfig;
+  let experimentConfig: PromptExperimentConfig;
   try {
     experimentConfig = await validateAndSetupExperiment(event);
   } catch (error) {
@@ -342,13 +391,13 @@ async function createAllDatasetRunItemsWithConfigError(
   errorMessage: string,
 ) {
   // Fetch all dataset items
-  const datasetItems = await prisma.datasetItem.findMany({
-    where: {
-      datasetId,
-      projectId,
-      status: DatasetStatus.ACTIVE,
-    },
-    orderBy: [{ createdAt: "desc" }, { id: "asc" }],
+  const datasetItems = await getDatasetItems({
+    projectId,
+    filterState: createDatasetItemFilterState({
+      datasetIds: [datasetId],
+      status: "ACTIVE",
+    }),
+    includeIO: true,
   });
 
   // Check for existing run items' dataset item ids to avoid duplicates
@@ -372,7 +421,7 @@ async function createAllDatasetRunItemsWithConfigError(
     let stringInput = "";
     try {
       stringInput = JSON.stringify(datasetItem.input);
-    } catch (error) {
+    } catch {
       logger.info(
         `Failed to stringify input for dataset item ${datasetItem.id}`,
       );
@@ -393,6 +442,7 @@ async function createAllDatasetRunItemsWithConfigError(
           datasetId: datasetItem.datasetId,
           runId: runId,
           datasetItemId: datasetItem.id,
+          datasetVersion: datasetItem.validFrom.toISOString(),
         },
       },
       // trace
@@ -402,7 +452,7 @@ async function createAllDatasetRunItemsWithConfigError(
         timestamp,
         body: {
           id: traceId,
-          environment: PROMPT_EXPERIMENT_ENVIRONMENT,
+          environment: LangfuseInternalTraceEnvironment.PromptExperiments,
           name: `dataset-run-item-${runItemId.slice(0, 5)}`,
           input: stringInput,
         },
@@ -414,7 +464,7 @@ async function createAllDatasetRunItemsWithConfigError(
         timestamp,
         body: {
           id: generationId,
-          environment: PROMPT_EXPERIMENT_ENVIRONMENT,
+          environment: LangfuseInternalTraceEnvironment.PromptExperiments,
           traceId,
           input: stringInput,
           level: "ERROR" as const,
@@ -429,16 +479,17 @@ async function createAllDatasetRunItemsWithConfigError(
       `Creating ${events.length / 3} dataset run items with config error`,
     );
 
-    await processEventBatch(
-      events,
-      {
-        validKey: true,
-        scope: {
-          projectId,
-          accessLevel: "project" as const,
-        },
+    const auth = {
+      validKey: true as const,
+      scope: {
+        projectId,
+        accessLevel: "project" as const,
       },
-      { isLangfuseInternal: true },
-    );
+    };
+
+    await processEventBatch(events, auth, {
+      isLangfuseInternal: true,
+      attribution: createUnknownSdkIngestionAttribution({ authCheck: auth }),
+    });
   }
 }

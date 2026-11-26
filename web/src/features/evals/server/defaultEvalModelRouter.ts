@@ -1,16 +1,16 @@
+import { DefaultEvalModelService } from "@langfuse/shared/src/server";
 import { throwIfNoProjectAccess } from "@/src/features/rbac/utils/checkProjectAccess";
 import {
   createTRPCRouter,
   protectedProjectProcedure,
 } from "@/src/server/api/trpc";
-import { z } from "zod/v4";
+import { z } from "zod";
+
+import { ZodModelConfig } from "@langfuse/shared";
 import {
-  InvalidRequestError,
-  LangfuseNotFoundError,
-  ZodModelConfig,
-} from "@langfuse/shared";
-import { DefaultEvalModelService } from "@langfuse/shared/src/server";
-import { TRPCError } from "@trpc/server";
+  deleteDefaultEvalModel,
+  upsertDefaultEvalModel,
+} from "@/src/features/evals/server/defaultEvalModelService";
 
 export const defaultEvalModelRouter = createTRPCRouter({
   fetchDefaultModel: protectedProjectProcedure
@@ -41,16 +41,13 @@ export const defaultEvalModelRouter = createTRPCRouter({
         scope: "evalDefaultModel:CUD",
       });
 
-      try {
-        return DefaultEvalModelService.upsertDefaultModel(input);
-      } catch (error) {
-        if (error instanceof InvalidRequestError) {
-          throw new TRPCError({ code: "BAD_REQUEST", message: error.message });
-        } else if (error instanceof LangfuseNotFoundError) {
-          throw new TRPCError({ code: "NOT_FOUND", message: error.message });
-        }
-        throw error;
-      }
+      return upsertDefaultEvalModel({
+        projectId: input.projectId,
+        provider: input.provider,
+        model: input.model,
+        modelParams: input.modelParams,
+        actor: { session: ctx.session },
+      });
     }),
   deleteDefaultModel: protectedProjectProcedure
     .input(z.object({ projectId: z.string() }))
@@ -61,35 +58,9 @@ export const defaultEvalModelRouter = createTRPCRouter({
         scope: "evalDefaultModel:CUD",
       });
 
-      // Invalidate all eval jobs that rely on the default model
-      return ctx.prisma.$transaction(async (tx) => {
-        const evalTemplates = await tx.evalTemplate.findMany({
-          where: {
-            OR: [{ projectId: input.projectId }, { projectId: null }],
-            provider: null,
-            model: null,
-          },
-        });
-
-        await tx.jobConfiguration.updateMany({
-          where: {
-            evalTemplateId: { in: evalTemplates.map((et) => et.id) },
-            projectId: input.projectId,
-          },
-          data: {
-            status: "INACTIVE",
-          },
-        });
-
-        // Delete the default model within the transaction
-        await tx.defaultLlmModel.delete({
-          // unique constraint on projectId
-          where: {
-            projectId: input.projectId,
-          },
-        });
-
-        return { success: true };
+      return deleteDefaultEvalModel({
+        projectId: input.projectId,
+        actor: { session: ctx.session },
       });
     }),
 });

@@ -1,28 +1,42 @@
+/* eslint-disable no-nested-ternary, react/no-unstable-nested-components */
 import { DataTable } from "@/src/components/table/data-table";
 import { type LangfuseColumnDef } from "@/src/components/table/types";
-import { api } from "@/src/utils/api";
+import { api, type RouterInputs } from "@/src/utils/api";
+import { safeExtract } from "@/src/utils/map-utils";
 import { useQueryParams, withDefault, NumberParam } from "use-query-params";
 import { type RouterOutput } from "@/src/utils/types";
-import useColumnVisibility from "@/src/features/column-visibility/hooks/useColumnVisibility";
+import { default as useColumnOrder } from "@/src/features/column-visibility/hooks/useColumnOrder";
+import { default as useColumnVisibility } from "@/src/features/column-visibility/hooks/useColumnVisibility";
 import { DataTableToolbar } from "@/src/components/table/data-table-toolbar";
-import { useRowHeightLocalStorage } from "@/src/components/table/data-table-row-height-switch";
-import useColumnOrder from "@/src/features/column-visibility/hooks/useColumnOrder";
-import { CreateOrEditAnnotationQueueButton } from "@/src/features/annotation-queues/components/CreateOrEditAnnotationQueueButton";
-import { type ScoreDataType } from "@langfuse/shared";
-import { getScoreDataTypeIcon } from "@/src/features/scores/components/ScoreDetailColumnHelpers";
 import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuLabel,
-  DropdownMenuTrigger,
-} from "@/src/components/ui/dropdown-menu";
-import { ClipboardPen, Lock, MoreVertical } from "lucide-react";
+  customRowHeightMenu,
+  isCompactRowHeight,
+  useCompactRows,
+  useRowHeightLocalStorage,
+} from "@/src/components/table/data-table-row-height-switch";
+import { ClipboardPen, Lock } from "@langfuse/icons";
 import { Button } from "@/src/components/ui/button";
 import { cn } from "@/src/utils/tailwind";
-import TableLink from "@/src/components/table/table-link";
+import { createLinkTableColumn } from "@/src/components/design-system/table/columns/createLinkTableColumn";
+import { createNumberTableColumn } from "@/src/components/design-system/table/columns/createNumberTableColumn";
+import { createTextTableColumn } from "@/src/components/design-system/table/columns/createTextTableColumn";
 import Link from "next/link";
 import { useHasProjectAccess } from "@/src/features/rbac/utils/checkProjectAccess";
 import { DeleteAnnotationQueueButton } from "@/src/features/annotation-queues/components/DeleteAnnotationQueueButton";
+import { getScoreDataTypeIcon } from "@/src/features/scores/lib/scoreColumns";
+import { type OrderByState, type ScoreConfigDataType } from "@langfuse/shared";
+import { useOrderByState } from "@/src/features/orderBy/hooks/useOrderByState";
+
+type QueueOrderBy = RouterInputs["annotationQueues"]["all"]["orderBy"];
+
+/** The Name column keeps the id `key`, which the server sorts as `name`. */
+function toQueueOrderBy(orderBy: OrderByState): QueueOrderBy {
+  if (!orderBy) return null;
+  if (orderBy.column === "key") return { column: "name", order: orderBy.order };
+  if (orderBy.column === "createdAt")
+    return { column: "createdAt", order: orderBy.order };
+  return null;
+}
 
 type RowData = {
   key: {
@@ -32,15 +46,44 @@ type RowData = {
   description?: string;
   countCompletedItems: number;
   countPendingItems: number;
-  scoreConfigs: { id: string; name: string; dataType: ScoreDataType }[];
+  scoreConfigs: { id: string; name: string; dataType: ScoreConfigDataType }[];
   createdAt: string;
   isAssigned: boolean;
 };
 
+function AnnotationQueueScoreConfigs({
+  fallbackCompact,
+  scoreConfigs,
+}: {
+  fallbackCompact: boolean;
+  scoreConfigs: RowData["scoreConfigs"];
+}) {
+  const compact = useCompactRows(fallbackCompact);
+  return (
+    <span
+      className={cn(
+        "grid h-full items-center overflow-auto",
+        compact && "leading-3",
+      )}
+    >
+      {scoreConfigs
+        .map(
+          (config) => `${getScoreDataTypeIcon(config.dataType)} ${config.name}`,
+        )
+        .join(", ")}
+    </span>
+  );
+}
+
 export function AnnotationQueuesTable({ projectId }: { projectId: string }) {
-  const [rowHeight, setRowHeight] = useRowHeightLocalStorage(
+  const [rowHeight, setRowHeight, rowHeights] = useRowHeightLocalStorage(
     "annotationQueues",
     "s",
+  );
+  const compactRows = isCompactRowHeight(
+    rowHeight,
+    rowHeights.mode,
+    rowHeights.activeHeightPx,
   );
 
   const [paginationState, setPaginationState] = useQueryParams({
@@ -48,10 +91,16 @@ export function AnnotationQueuesTable({ projectId }: { projectId: string }) {
     pageSize: withDefault(NumberParam, 50),
   });
 
+  const [orderByState, setOrderByState] = useOrderByState({
+    column: "createdAt",
+    order: "DESC",
+  });
+
   const queues = api.annotationQueues.all.useQuery({
     projectId: projectId,
     page: paginationState.pageIndex,
     limit: paginationState.pageSize,
+    orderBy: toQueueOrderBy(orderByState),
   });
 
   const hasAccess = useHasProjectAccess({
@@ -60,56 +109,47 @@ export function AnnotationQueuesTable({ projectId }: { projectId: string }) {
   });
 
   const columns: LangfuseColumnDef<RowData>[] = [
-    {
+    createLinkTableColumn<RowData, RowData["key"]>({
       accessorKey: "key",
       header: "Name",
-      id: "key",
+      enableSorting: true,
       size: 150,
-      isPinned: true,
-      cell: ({ row }) => {
-        const key: RowData["key"] = row.getValue("key");
-        return key && "id" in key && typeof key.id === "string" ? (
-          <TableLink
-            path={`/project/${projectId}/annotation-queues/${key.id}`}
-            value={key.name}
-          />
-        ) : undefined;
+      isPinnedLeft: true,
+      isFixedPosition: true,
+      getCell: (key) => {
+        if (key && "id" in key && typeof key.id === "string") {
+          return {
+            type: "link",
+            props: {
+              path: `/project/${projectId}/annotation-queues/${key.id}`,
+              value: key.name,
+            },
+          };
+        }
+
+        return undefined;
       },
-    },
-    {
+    }),
+    createTextTableColumn<RowData>({
       accessorKey: "description",
       header: "Description",
-      id: "description",
       enableHiding: true,
       size: 200,
-      cell: ({ row }) => {
-        const description: RowData["description"] = row.getValue("description");
-        return (
-          <span
-            className={cn(
-              "grid h-full items-center overflow-auto",
-              rowHeight === "s" && "leading-3",
-            )}
-          >
-            {description}
-          </span>
-        );
-      },
-    },
-    {
+    }),
+    createNumberTableColumn<RowData>({
       accessorKey: "countCompletedItems",
       header: "Completed Items",
-      id: "countCompletedItems",
       enableHiding: true,
       size: 90,
-    },
-    {
+      formatter: (value) => String(value),
+    }),
+    createNumberTableColumn<RowData>({
       accessorKey: "countPendingItems",
       header: "Pending Items",
-      id: "countPendingItems",
       enableHiding: true,
       size: 90,
-    },
+      formatter: (value) => String(value),
+    }),
     {
       accessorKey: "scoreConfigs",
       header: "Score Configs",
@@ -121,19 +161,10 @@ export function AnnotationQueuesTable({ projectId }: { projectId: string }) {
           row.getValue("scoreConfigs");
 
         return (
-          <span
-            className={cn(
-              "grid h-full items-center overflow-auto",
-              rowHeight === "s" && "leading-3",
-            )}
-          >
-            {scoreConfigs
-              .map(
-                (config) =>
-                  `${getScoreDataTypeIcon(config.dataType)} ${config.name}`,
-              )
-              .join(", ")}
-          </span>
+          <AnnotationQueueScoreConfigs
+            fallbackCompact={compactRows}
+            scoreConfigs={scoreConfigs}
+          />
         );
       },
     },
@@ -142,18 +173,19 @@ export function AnnotationQueuesTable({ projectId }: { projectId: string }) {
       header: "Created",
       id: "createdAt",
       enableHiding: true,
+      enableSorting: true,
       size: 150,
     },
     {
       accessorKey: "processAction",
       header: "Process",
       id: "processAction",
-      isPinned: true,
+      isFixedPosition: true,
       cell: ({ row }) => {
         const key: RowData["key"] = row.getValue("key");
         return !hasAccess ? (
           <Button size="sm" disabled>
-            <Lock className="mr-1 h-3 w-3" />
+            <Lock size="base" __rawClassName="mr-1" />
             <span className="text-xs">Process queue</span>
           </Button>
         ) : (
@@ -161,7 +193,7 @@ export function AnnotationQueuesTable({ projectId }: { projectId: string }) {
             <Link
               href={`/project/${projectId}/annotation-queues/${key.id}/items`}
             >
-              <ClipboardPen className="mr-1 h-3 w-3" />
+              <ClipboardPen size="base" __rawClassName="mr-1" />
               <span className="text-xs">Process queue</span>
             </Link>
           </Button>
@@ -173,32 +205,16 @@ export function AnnotationQueuesTable({ projectId }: { projectId: string }) {
       header: "Actions",
       id: "actions",
       size: 70,
-      isPinned: true,
+      isFixedPosition: true,
       cell: ({ row }) => {
         const key: RowData["key"] = row.getValue("key");
         return (
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button variant="ghost" className="h-8 w-8 p-0">
-                <span className="sr-only">Open menu</span>
-                <MoreVertical className="h-4 w-4" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              <DropdownMenuLabel>Actions</DropdownMenuLabel>
-              <div className="flex flex-col space-y-0.5">
-                <CreateOrEditAnnotationQueueButton
-                  projectId={projectId}
-                  queueId={key.id}
-                  variant="ghost"
-                />
-                <DeleteAnnotationQueueButton
-                  projectId={projectId}
-                  queueId={key.id}
-                />
-              </div>
-            </DropdownMenuContent>
-          </DropdownMenu>
+          <div className="flex items-center gap-1">
+            <DeleteAnnotationQueueButton
+              projectId={projectId}
+              queueId={key.id}
+            />
+          </div>
         );
       },
     },
@@ -231,6 +247,7 @@ export function AnnotationQueuesTable({ projectId }: { projectId: string }) {
   return (
     <>
       <DataTableToolbar
+        tableName="annotation-queues"
         columns={columns}
         columnVisibility={columnVisibility}
         setColumnVisibility={setColumnVisibility}
@@ -238,9 +255,10 @@ export function AnnotationQueuesTable({ projectId }: { projectId: string }) {
         setColumnOrder={setColumnOrder}
         rowHeight={rowHeight}
         setRowHeight={setRowHeight}
+        customRowHeight={customRowHeightMenu(rowHeights)}
       />
       <DataTable
-        tableName={"annotationQueues"}
+        tableName="annotationQueues"
         columns={columns}
         data={
           queues.isLoading
@@ -254,7 +272,9 @@ export function AnnotationQueuesTable({ projectId }: { projectId: string }) {
               : {
                   isLoading: false,
                   isError: false,
-                  data: queues.data.queues.map((t) => convertToTableRow(t)),
+                  data: safeExtract(queues.data, "queues", []).map((t) =>
+                    convertToTableRow(t),
+                  ),
                 }
         }
         pagination={{
@@ -266,7 +286,12 @@ export function AnnotationQueuesTable({ projectId }: { projectId: string }) {
         onColumnVisibilityChange={setColumnVisibility}
         columnOrder={columnOrder}
         onColumnOrderChange={setColumnOrder}
+        orderBy={orderByState}
+        setOrderBy={setOrderByState}
         rowHeight={rowHeight}
+        customRowHeightPx={rowHeights.activeHeightPx}
+        onCustomRowHeightChange={rowHeights.setCustomPx}
+        onSelectRowHeight={setRowHeight}
         getRowClassName={(row) =>
           row.isAssigned ? "bg-primary/5 border-l-4 border-l-primary/40" : ""
         }

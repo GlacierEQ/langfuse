@@ -1,165 +1,148 @@
-import { api } from "@/src/utils/api";
-import { MoreHorizontal, X } from "lucide-react";
-import { useHasProjectAccess } from "@/src/features/rbac/utils/checkProjectAccess";
+import { type RouterOutputs } from "@/src/utils/api";
+import { MoreHorizontal, X } from "@langfuse/icons";
 import { Button } from "@/src/components/ui/button";
-import { MultiSelectCombobox } from "@/src/components/ui/multi-select-combobox";
-import { useUserSearch } from "@/src/features/annotation-queues/hooks/useUserSearch";
-import { useSelectedUsers } from "@/src/features/annotation-queues/hooks/useSelectedUsers";
+import { AsyncMultiSelectTagInput } from "@/src/components/design-system/AsyncMultiSelectTagInput/AsyncMultiSelectTagInput";
+import { useRef } from "react";
 
 interface UserAssignmentSectionProps {
-  projectId: string;
   selectedUserIds: string[];
   onChange: (userIds: string[]) => void;
-  queueId?: string;
+  users: RouterOutputs["members"]["byProjectId"]["users"];
+  assignedUsers: RouterOutputs["annotationQueueAssignments"]["byQueueId"]["assignments"];
+  totalAssignedUsers: number;
+  searchQuery: string;
+  onSearchChange: (query: string) => void;
+  searchResults: RouterOutputs["members"]["byProjectId"]["users"];
+  isLoading: boolean;
+  hasMoreResults: boolean;
+  canWrite: boolean;
+  isRemoving: boolean;
+  onRemove: (userId: string) => void;
 }
 
 export const UserAssignmentSection = ({
-  projectId,
   selectedUserIds,
   onChange,
-  queueId,
+  users,
+  assignedUsers,
+  totalAssignedUsers,
+  searchQuery,
+  onSearchChange,
+  searchResults,
+  isLoading,
+  hasMoreResults,
+  canWrite,
+  isRemoving,
+  onRemove,
 }: UserAssignmentSectionProps) => {
-  const hasQueueAssignmentsReadAccess = useHasProjectAccess({
-    projectId: projectId,
-    scope: "annotationQueueAssignments:read",
-  });
-  const hasQueueAssignmentWriteAccess = useHasProjectAccess({
-    projectId: projectId,
-    scope: "annotationQueueAssignments:CUD",
+  const containerRef = useRef<HTMLDivElement>(null);
+  const selectedUsers = selectedUserIds.map((id) => {
+    const user = users.find((user) => user.id === id);
+    return { value: id, label: user?.name || user?.email || id };
   });
 
-  // Get current assigned users
-  const queueAssignmentsQuery =
-    api.annotationQueueAssignments.byQueueId.useQuery(
-      { projectId, queueId: queueId as string },
-      { enabled: !!queueId && hasQueueAssignmentsReadAccess },
-    );
-
-  // Combine selected users and assigned users for exclusion
-  const assignedUserIds =
-    queueAssignmentsQuery.data?.assignments.map((user: any) => user.id) || [];
-  const excludeUserIds = [...new Set([...selectedUserIds, ...assignedUserIds])];
-
-  const userSearch = useUserSearch({
-    projectId,
-    excludeUserIds,
-  });
-
-  const { selectedUsers } = useSelectedUsers({
-    projectId,
-    selectedUserIds,
-  });
-
-  // Handle user selection changes
-  const handleUsersChange = (users: typeof userSearch.searchResults) => {
-    const userIds = users.map((user) => user.id);
-    onChange(userIds);
-  };
-
-  // Check if there are more assigned users than shown
-  const hasMoreAssignedUsers =
-    queueAssignmentsQuery.data &&
-    queueAssignmentsQuery.data.totalCount >
-      queueAssignmentsQuery.data.assignments.length;
+  const hasMoreAssignedUsers = totalAssignedUsers > assignedUsers.length;
 
   return (
-    <div className="space-y-4">
-      {/* User Selection Combobox */}
-      <MultiSelectCombobox
-        selectedItems={selectedUsers}
-        onItemsChange={handleUsersChange}
-        searchQuery={userSearch.searchQuery}
-        onSearchChange={userSearch.setSearchQuery}
-        searchResults={userSearch.searchResults}
-        isLoading={userSearch.isLoading}
-        disabled={!hasQueueAssignmentWriteAccess}
+    <div className="space-y-4" ref={containerRef}>
+      <AsyncMultiSelectTagInput
+        aria-label="Users to assign"
+        value={selectedUsers}
+        onValueChange={(selection) =>
+          onChange(selection.map(({ value }) => value))
+        }
+        search={{
+          value: searchQuery,
+          onValueChange: onSearchChange,
+          placeholder: "Search users to add...",
+        }}
+        options={searchResults
+          .filter((user) => !selectedUserIds.includes(user.id))
+          .map((user) => ({
+            value: user.id,
+            label: user.name || user.email,
+            secondaryLabel: user.name ? user.email : undefined,
+          }))}
+        loading={isLoading ? { message: "Loading users..." } : undefined}
+        disabled={!canWrite}
         placeholder="Search users to add..."
-        hasMoreResults={userSearch.hasMoreResults}
-        getItemKey={(user) => user.id}
-        renderSelectedItem={(user, onRemove) => (
-          <div className="flex flex-shrink-0 items-center gap-1 rounded-md bg-muted px-2 py-1 text-xs">
-            <span className="max-w-32 truncate">{user.name || user.email}</span>
-            <Button
-              variant="ghost"
-              size="sm"
-              className="h-4 w-4 p-0 hover:bg-muted-foreground/20"
-              onClick={onRemove}
-            >
-              <X className="h-3 w-3" />
-            </Button>
-          </div>
-        )}
-        renderItem={(user, isSelected, onToggle) => (
-          <div
-            className="flex cursor-pointer items-center gap-3 px-3 py-2 transition-colors hover:bg-muted/50"
-            onClick={onToggle}
-          >
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-3">
-                <p className="truncate text-xs font-medium">
-                  {user.name || "Unnamed User"}
-                </p>
-                <p className="truncate text-xs text-muted-foreground">
-                  {user.email}
-                </p>
-              </div>
-            </div>
-            {isSelected && (
-              <div className="text-xs text-muted-foreground">✓</div>
-            )}
-          </div>
-        )}
+        emptyMessage="No users found."
+        onAfterOpenChange={(open) => {
+          if (open) {
+            setTimeout(() => {
+              containerRef.current?.scrollIntoView({
+                behavior: "smooth",
+                block: "center",
+              });
+            }, 100);
+          }
+        }}
       />
+      {hasMoreResults && !isLoading && (
+        <p className="text-muted-foreground text-xs">
+          More results available, refine your search.
+        </p>
+      )}
 
       {/* Assigned Users Section */}
-      {queueAssignmentsQuery.data &&
-        queueAssignmentsQuery.data?.totalCount > 0 && (
-          <div className="space-y-2">
-            <h4 className="text-sm text-muted-foreground">
-              Assigned to ({queueAssignmentsQuery.data?.totalCount})
-            </h4>
-            <div className="max-h-32 overflow-y-auto rounded-md border bg-background">
-              {queueAssignmentsQuery.data?.assignments.map(
-                (user: any, index: number) => (
-                  <div key={user.id}>
-                    <div className="flex items-center justify-between gap-3 px-3 py-2">
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-3">
-                          <p className="truncate text-xs font-medium">
-                            {user.name || "Unnamed User"}
-                          </p>
-                          <p className="truncate text-xs text-muted-foreground">
-                            {user.email}
-                          </p>
-                        </div>
+      {totalAssignedUsers > 0 && (
+        <div className="space-y-2">
+          <h4 className="text-muted-foreground text-sm">
+            Assigned to ({totalAssignedUsers})
+          </h4>
+          <div className="bg-background max-h-32 overflow-y-auto rounded-md border">
+            {assignedUsers.map((user, index) => {
+              const userName = user.name || "Unnamed User";
+
+              return (
+                <div key={user.id}>
+                  <div className="flex items-center justify-between gap-3 px-3 py-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-3">
+                        <p
+                          className="truncate text-xs font-bold"
+                          title={userName}
+                        >
+                          {userName}
+                        </p>
+                        <p
+                          className="text-muted-foreground truncate text-xs"
+                          title={user.email ?? undefined}
+                        >
+                          {user.email}
+                        </p>
                       </div>
-                      {/* <Button variant="ghost" size="icon-sm">
-                        <X className="h-3 w-3" />
-                      </Button> */}
                     </div>
-                    {(index <
-                      queueAssignmentsQuery.data?.assignments.length - 1 ||
-                      hasMoreAssignedUsers) && (
-                      <div className="border-b border-border/50" />
-                    )}
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      disabled={!canWrite || isRemoving}
+                      onClick={() => onRemove(user.id)}
+                    >
+                      <X size="base" color="default" />
+                    </Button>
                   </div>
-                ),
-              )}
-              {hasMoreAssignedUsers && (
-                <div className="flex items-center gap-3 px-3 py-2 text-muted-foreground">
-                  <MoreHorizontal className="h-4 w-4" />
-                  <div className="min-w-0 flex-1">
-                    <p className="text-xs italic">
-                      {queueAssignmentsQuery.data.totalCount -
-                        queueAssignmentsQuery.data.assignments.length}{" "}
-                      more assigned users
-                    </p>
-                  </div>
+                  {(index < assignedUsers.length - 1 ||
+                    hasMoreAssignedUsers) && (
+                    <div className="border-border/50 border-b" />
+                  )}
                 </div>
-              )}
-            </div>
+              );
+            })}
+            {hasMoreAssignedUsers && (
+              <div className="text-muted-foreground flex items-center gap-3 px-3 py-2">
+                <MoreHorizontal size="base" />
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs italic">
+                    {totalAssignedUsers - assignedUsers.length} more assigned
+                    users
+                  </p>
+                </div>
+              </div>
+            )}
           </div>
-        )}
+        </div>
+      )}
     </div>
   );
 };

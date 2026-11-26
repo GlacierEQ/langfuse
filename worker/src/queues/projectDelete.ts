@@ -1,40 +1,45 @@
 import { Job, Processor } from "bullmq";
 import {
+  deleteEventsByProjectId,
+  deleteMediaLinkRowsByProjectId,
+  deleteMediaFiles,
   deleteObservationsByProjectId,
   deleteScoresByProjectId,
   deleteTracesByProjectId,
   deleteDatasetRunItemsByProjectId,
+  findAllMediaByProjectId,
   getCurrentSpan,
+  getS3MediaStorageClient,
   logger,
   QueueName,
   removeIngestionEventsFromS3AndDeleteClickhouseRefsForProject,
-  StorageService,
-  StorageServiceFactory,
   TQueueJobTypes,
-  executeWithDatasetRunItemsStrategy,
-  DatasetRunItemsOperationType,
 } from "@langfuse/shared/src/server";
+import { deleteTopicDataByProjectId } from "@langfuse/shared/topics/server";
 import { prisma } from "@langfuse/shared/src/db";
 import { Prisma } from "@prisma/client";
-import { env } from "../env";
+import { env, v4WritesToEventsTable } from "../env";
 
-let s3MediaStorageClient: StorageService;
-
-const getS3MediaStorageClient = (bucketName: string): StorageService => {
-  if (!s3MediaStorageClient) {
-    s3MediaStorageClient = StorageServiceFactory.getInstance({
-      bucketName,
-      accessKeyId: env.LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID,
-      secretAccessKey: env.LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY,
-      endpoint: env.LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT,
-      region: env.LANGFUSE_S3_MEDIA_UPLOAD_REGION,
-      forcePathStyle: env.LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE === "true",
-      awsSse: env.LANGFUSE_S3_MEDIA_UPLOAD_SSE,
-      awsSseKmsKeyId: env.LANGFUSE_S3_MEDIA_UPLOAD_SSE_KMS_KEY_ID,
+async function deleteProjectMediaInBatches(params: {
+  projectId: string;
+  bucket: string;
+}): Promise<void> {
+  const { projectId } = params;
+  const storageClient = getS3MediaStorageClient(params.bucket);
+  // Each batch commits, so a retried job resumes. The cursor moves past
+  // rows that deleteMediaFiles skips, so the loop always terminates.
+  let afterId: string | undefined;
+  while (true) {
+    const mediaFiles = await findAllMediaByProjectId({
+      projectId,
+      limit: env.LANGFUSE_BATCH_PROJECT_MEDIA_CLEANER_BATCH_SIZE,
+      afterId,
     });
+    if (mediaFiles.length === 0) return;
+    await deleteMediaFiles({ projectId, mediaFiles, storageClient });
+    afterId = mediaFiles[mediaFiles.length - 1].id;
   }
-  return s3MediaStorageClient;
-};
+}
 
 export const projectDeleteProcessor: Processor = async (
   job: Job<TQueueJobTypes[QueueName.ProjectDelete]>,
@@ -56,62 +61,54 @@ export const projectDeleteProcessor: Processor = async (
 
   logger.info(`Deleting ${projectId} in org ${orgId}`);
 
-  // Delete media data from S3 for project
+  await deleteMediaLinkRowsByProjectId({
+    projectId,
+    batchSize: env.LANGFUSE_BATCH_PROJECT_MEDIA_CLEANER_BATCH_SIZE,
+  });
+
+  // Delete media data from S3 and PG for project
   if (env.LANGFUSE_S3_MEDIA_UPLOAD_BUCKET) {
     logger.info(`Deleting media for ${projectId} in org ${orgId}`);
-    const mediaFilesToDelete = await prisma.media.findMany({
-      select: {
-        id: true,
-        projectId: true,
-        bucketPath: true,
-      },
-      where: {
-        projectId,
-      },
+    await deleteProjectMediaInBatches({
+      projectId,
+      bucket: env.LANGFUSE_S3_MEDIA_UPLOAD_BUCKET,
     });
-    const mediaStorageClient = getS3MediaStorageClient(
-      env.LANGFUSE_S3_MEDIA_UPLOAD_BUCKET,
-    );
-    // Delete from Cloud Storage
-    await mediaStorageClient.deleteFiles(
-      mediaFilesToDelete.map((f) => f.bucketPath),
-    );
-    // No need to delete from table as this will be done below via Prisma
   }
 
-  logger.info(`Deleting S3 event logs for ${projectId} in org ${orgId}`);
-
-  // Remove event files from S3
-  await removeIngestionEventsFromS3AndDeleteClickhouseRefsForProject(
-    projectId,
-    undefined,
+  logger.info(
+    `Deleting ClickHouse and S3 data for ${projectId} in org ${orgId}`,
   );
-
-  logger.info(`Deleting ClickHouse data for ${projectId} in org ${orgId}`);
 
   // Delete project data from ClickHouse first
   await Promise.all([
+    env.LANGFUSE_ENABLE_BLOB_STORAGE_FILE_LOG === "true"
+      ? removeIngestionEventsFromS3AndDeleteClickhouseRefsForProject(
+          projectId,
+          undefined,
+        )
+      : Promise.resolve(),
     deleteTracesByProjectId(projectId),
     deleteObservationsByProjectId(projectId),
     deleteScoresByProjectId(projectId),
+    deleteTopicDataByProjectId(projectId),
+    v4WritesToEventsTable(env)
+      ? deleteEventsByProjectId(projectId)
+      : Promise.resolve(),
   ]);
 
-  await executeWithDatasetRunItemsStrategy({
-    input: {
-      projectId,
-    },
-    operationType: DatasetRunItemsOperationType.WRITE,
-    postgresExecution: async () => {},
-    clickhouseExecution: async () => {
-      // Trigger async delete of dataset run items
-      await deleteDatasetRunItemsByProjectId({ projectId });
-    },
-  });
+  // Trigger async delete of dataset run items
+  await deleteDatasetRunItemsByProjectId(projectId);
 
   logger.info(`Deleting PG data for project ${projectId} in org ${orgId}`);
 
   // Finally, delete the project itself which should delete all related
-  // resources due to the referential actions defined via Prisma
+  // resources due to the referential actions defined via Prisma.
+  //
+  // WARNING: unbounded. The cascade removes all rows with a cascading relation
+  // to the project in a single statement and transaction. For large projects
+  // this holds one long transaction on the Postgres writer and can pin its
+  // CPU. Delete large child tables in bounded batches before this call rather
+  // than relying on the cascade.
   try {
     const existingProject = await prisma.project.findUnique({
       where: {

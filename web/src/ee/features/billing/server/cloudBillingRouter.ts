@@ -1,31 +1,98 @@
-import { createStripeClientReference } from "@/src/ee/features/billing/stripeClientReference";
-import { stripeClient } from "@/src/ee/features/billing/utils/stripe";
-import { stripeProducts } from "@/src/ee/features/billing/utils/stripeProducts";
-import { env } from "@/src/env.mjs";
+import * as z from "zod";
+
 import { throwIfNoEntitlement } from "@/src/features/entitlements/server/hasEntitlement";
-import { parseDbOrg } from "@langfuse/shared";
+
 import {
   createTRPCRouter,
   protectedOrganizationProcedure,
+  protectedOrganizationProcedureWithoutTracing,
 } from "@/src/server/api/trpc";
 import { TRPCError } from "@trpc/server";
-import * as z from "zod/v4";
 import { throwIfNoOrganizationAccess } from "@/src/features/rbac/utils/checkOrganizationAccess";
 import { auditLog } from "@/src/features/audit-logs/auditLog";
+import { logger } from "@langfuse/shared/src/server";
 import {
-  getObservationCountOfProjectsSinceCreationDate,
-  getScoreCountOfProjectsSinceCreationDate,
-  getTraceCountOfProjectsSinceCreationDate,
-  logger,
-} from "@langfuse/shared/src/server";
-import { UsageAlertService } from "./usageAlertService";
+  type BillingProvider,
+  LangfuseNotFoundError,
+  parseDbOrg,
+} from "@langfuse/shared";
+import {
+  resolveBillingProvider,
+  resolveBillingService,
+} from "./resolveBillingService";
+import { redeemEnterpriseTrial } from "./enterpriseTrial";
+import { isCloudBillingEnabled } from "../utils/isCloudBillingEnabled";
+import { env } from "@/src/env.mjs";
+import { CouponCodeSchema } from "../utils/coupons";
+import { assertCouponRedemptionRateLimit } from "./coupons/couponRateLimit";
+import { buildCouponRedemptionPayload } from "./coupons/couponRedemption";
+
+const PROVIDER_LABEL: Record<BillingProvider, string> = {
+  stripe: "Stripe",
+  clickhouse: "ClickHouse Billing",
+};
+
+/**
+ * Names the provider that actually failed. Both procedures below can dispatch
+ * to either provider, so a hardcoded "Stripe error:" would point on-call at
+ * the wrong system for a CHB REST failure.
+ */
+const billingErrorMessage = (
+  billingProvider: BillingProvider,
+  error: unknown,
+) => {
+  const label = PROVIDER_LABEL[billingProvider];
+  return `${label} error: ${error instanceof Error ? error.message : `Unknown ${label} error`}`;
+};
 
 export const cloudBillingRouter = createTRPCRouter({
+  getSubscriptionInfo: protectedOrganizationProcedure
+    .input(
+      z.object({
+        orgId: z.string(),
+        opId: z.string().optional(),
+      }),
+    )
+    .query(async ({ input, ctx }) => {
+      throwIfNoEntitlement({
+        entitlement: "cloud-billing",
+        sessionUser: ctx.session.user,
+        orgId: input.orgId,
+      });
+      throwIfNoOrganizationAccess({
+        organizationId: input.orgId,
+        scope: "langfuseCloudBilling:CRUD",
+        session: ctx.session,
+      });
+
+      // Return null for non-cloud environments to avoid 500 errors
+      if (!isCloudBillingEnabled()) {
+        logger.info(
+          "cloudBilling.getSubscriptionInfo called in non-cloud environment, returning null",
+          { orgId: input.orgId },
+        );
+        return {
+          cancellation: null,
+          scheduledChange: null,
+          billingPeriod: null,
+          hasValidPaymentMethod: false,
+          billingProvider: "stripe" as const,
+        };
+      }
+
+      const { billingProvider, service } = await resolveBillingService(
+        ctx,
+        input.orgId,
+      );
+      const res = await service.getSubscriptionInfo(input.orgId);
+      return { ...res, billingProvider };
+    }),
   createStripeCheckoutSession: protectedOrganizationProcedure
     .input(
       z.object({
         orgId: z.string(),
         stripeProductId: z.string(),
+        opId: z.string().optional(),
       }),
     )
     .mutation(async ({ input, ctx }) => {
@@ -40,124 +107,42 @@ export const cloudBillingRouter = createTRPCRouter({
         orgId: input.orgId,
       });
 
-      const org = await ctx.prisma.organization.findUnique({
-        where: {
-          id: input.orgId,
-        },
-      });
-      if (!org) {
+      if (!isCloudBillingEnabled()) {
         throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "Organization not found",
-        });
-      }
-
-      const parsedOrg = parseDbOrg(org);
-      if (parsedOrg.cloudConfig?.plan)
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
+          code: "PRECONDITION_FAILED",
           message:
-            "Cannot initialize stripe checkout for orgs that have a manual/legacy plan",
-        });
-
-      if (!stripeClient)
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "Stripe client not initialized",
-        });
-
-      const stripeCustomerId = parsedOrg.cloudConfig?.stripe?.customerId;
-      const stripeActiveSubscriptionId =
-        parsedOrg.cloudConfig?.stripe?.activeSubscriptionId;
-      if (stripeActiveSubscriptionId) {
-        // If the org has a customer ID, do not return checkout options, should use the billing portal instead
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "Organization already has an active subscription",
+            "Cloud billing is not available in this environment. This feature requires NEXT_PUBLIC_LANGFUSE_CLOUD_REGION to be configured.",
         });
       }
 
-      if (
-        !stripeProducts.some(
-          (product) =>
-            Boolean(product.checkout) &&
-            product.stripeProductId === input.stripeProductId,
-        )
-      )
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "Invalid stripe product id",
-        });
+      const { service } = await resolveBillingService(ctx, input.orgId);
 
-      const product = await stripeClient.products.retrieve(
+      // opId is forwarded: the CHB path keys its checkout request on it, so
+      // dropping it would send a concurrent retry to CHB with no idempotency
+      // key and orphan a CH organization. Stripe stays byte-identical because
+      // its createCheckoutSession ignores the argument.
+      const url = await service.createCheckoutSession(
+        input.orgId,
         input.stripeProductId,
+        input.opId,
       );
-      if (!product.default_price) {
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "Product does not have a default price in Stripe",
-        });
-      }
-
-      const returnUrl = `${env.NEXTAUTH_URL}/organization/${input.orgId}/settings`;
-      const session = await stripeClient.checkout.sessions.create({
-        customer: stripeCustomerId,
-        line_items: [
-          {
-            price: product.default_price as string,
-          },
-        ],
-        client_reference_id:
-          createStripeClientReference(input.orgId) ?? undefined,
-        allow_promotion_codes: true,
-        tax_id_collection: {
-          enabled: true,
-        },
-        automatic_tax: {
-          enabled: true,
-        },
-        consent_collection: {
-          terms_of_service: "required",
-        },
-        ...(stripeCustomerId
-          ? {
-              customer_update: {
-                name: "auto",
-                address: "auto",
-              },
-            }
-          : {}),
-        billing_address_collection: "required",
-        success_url: returnUrl,
-        cancel_url: returnUrl,
-        mode: "subscription",
-        metadata: {
-          orgId: input.orgId,
-          cloudRegion: env.NEXT_PUBLIC_LANGFUSE_CLOUD_REGION ?? null,
-        },
-      });
-
-      if (!session.url)
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "Failed to create checkout session",
-        });
 
       auditLog({
         session: ctx.session,
         orgId: input.orgId,
-        resourceType: "stripeCheckoutSession",
-        resourceId: session.id,
-        action: "create",
+        resourceType: "organization",
+        resourceId: input.orgId,
+        action: "BillingService.createStripeCheckoutSession",
       });
 
-      return session.url;
+      return url;
     }),
   changeStripeSubscriptionProduct: protectedOrganizationProcedure
     .input(
       z.object({
         orgId: z.string(),
         stripeProductId: z.string(),
+        opId: z.string().optional(),
       }),
     )
     .mutation(async ({ input, ctx }) => {
@@ -172,115 +157,119 @@ export const cloudBillingRouter = createTRPCRouter({
         orgId: input.orgId,
       });
 
-      // check that product is valid
-      if (
-        !stripeProducts
-          .filter((i) => Boolean(i.checkout))
-          .map((i) => i.stripeProductId)
-          .includes(input.stripeProductId)
-      )
+      if (!isCloudBillingEnabled()) {
         throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "Invalid stripe product id, product not available",
-        });
-
-      const org = await ctx.prisma.organization.findUnique({
-        where: {
-          id: input.orgId,
-        },
-      });
-      if (!org) {
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "Organization not found",
+          code: "PRECONDITION_FAILED",
+          message:
+            "Cloud billing is not available in this environment. This feature requires NEXT_PUBLIC_LANGFUSE_CLOUD_REGION to be configured.",
         });
       }
 
-      const parsedOrg = parseDbOrg(org);
-      if (parsedOrg.cloudConfig?.plan)
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "Cannot change plan for orgs that have a manual/legacy plan",
-        });
+      const { service } = await resolveBillingService(ctx, input.orgId);
 
-      const stripeSubscriptionId =
-        parsedOrg.cloudConfig?.stripe?.activeSubscriptionId;
-
-      if (!stripeSubscriptionId)
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "Organization does not have an active subscription",
-        });
-
-      if (!stripeClient)
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "Stripe client not initialized",
-        });
-
-      const subscription =
-        await stripeClient.subscriptions.retrieve(stripeSubscriptionId);
-
-      if (
-        ["canceled", "paused", "incomplete", "incomplete_expired"].includes(
-          subscription.status,
-        )
-      )
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message:
-            "Subscription is not active, current status: " +
-            subscription.status,
-        });
-
-      if (subscription.items.data.length !== 1)
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "Subscription has multiple items",
-        });
-
-      const item = subscription.items.data[0];
-
-      if (
-        !stripeProducts
-          .map((i) => i.stripeProductId)
-          .includes(item.price.product as string)
-      )
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "Current subscription product is not a valid product",
-        });
-
-      const newProduct = await stripeClient.products.retrieve(
-        input.stripeProductId,
-      );
-      if (!newProduct.default_price)
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "New product does not have a default price in Stripe",
-        });
-
-      await stripeClient.subscriptions.update(stripeSubscriptionId, {
-        items: [
-          // remove current product from subscription
-          {
-            id: item.id,
-            deleted: true,
-          },
-          // add new product to subscription
-          {
-            price: newProduct.default_price as string,
-          },
-        ],
-        // reset billing cycle which causes immediate invoice for existing plan
-        billing_cycle_anchor: "now",
-        proration_behavior: "none",
+      // opId is intentionally not forwarded: the Stripe path never received
+      // it here, and §4.2 keeps Stripe behavior byte-identical.
+      await service.changePlan(input.orgId, input.stripeProductId);
+    }),
+  cancelStripeSubscription: protectedOrganizationProcedure
+    .input(
+      z.object({
+        orgId: z.string(),
+        opId: z.string().optional(),
+      }),
+    )
+    .mutation(async ({ input, ctx }) => {
+      throwIfNoOrganizationAccess({
+        organizationId: input.orgId,
+        scope: "langfuseCloudBilling:CRUD",
+        session: ctx.session,
       });
+      throwIfNoEntitlement({
+        entitlement: "cloud-billing",
+        sessionUser: ctx.session.user,
+        orgId: input.orgId,
+      });
+
+      if (!isCloudBillingEnabled()) {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message:
+            "Cloud billing is not available in this environment. This feature requires NEXT_PUBLIC_LANGFUSE_CLOUD_REGION to be configured.",
+        });
+      }
+
+      const { service } = await resolveBillingService(ctx, input.orgId);
+
+      await service.cancel(input.orgId, input.opId);
+
+      return { ok: true } as const;
+    }),
+  reactivateStripeSubscription: protectedOrganizationProcedure
+    .input(
+      z.object({
+        orgId: z.string(),
+        opId: z.string().optional(),
+      }),
+    )
+    .mutation(async ({ input, ctx }) => {
+      throwIfNoOrganizationAccess({
+        organizationId: input.orgId,
+        scope: "langfuseCloudBilling:CRUD",
+        session: ctx.session,
+      });
+      throwIfNoEntitlement({
+        entitlement: "cloud-billing",
+        sessionUser: ctx.session.user,
+        orgId: input.orgId,
+      });
+
+      if (!isCloudBillingEnabled()) {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message:
+            "Cloud billing is not available in this environment. This feature requires NEXT_PUBLIC_LANGFUSE_CLOUD_REGION to be configured.",
+        });
+      }
+
+      const { service } = await resolveBillingService(ctx, input.orgId);
+
+      await service.reactivate(input.orgId, input.opId);
+
+      return { ok: true } as const;
+    }),
+  clearPlanSwitchSchedule: protectedOrganizationProcedure
+    .input(z.object({ orgId: z.string(), opId: z.string().optional() }))
+    .mutation(async ({ input, ctx }) => {
+      throwIfNoOrganizationAccess({
+        organizationId: input.orgId,
+        scope: "langfuseCloudBilling:CRUD",
+        session: ctx.session,
+      });
+      throwIfNoEntitlement({
+        entitlement: "cloud-billing",
+        sessionUser: ctx.session.user,
+        orgId: input.orgId,
+      });
+
+      if (!isCloudBillingEnabled()) {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message:
+            "Cloud billing is not available in this environment. This feature requires NEXT_PUBLIC_LANGFUSE_CLOUD_REGION to be configured.",
+        });
+      }
+
+      const { service } = await resolveBillingService(ctx, input.orgId);
+
+      await service.clearPlanSwitchSchedule(input.orgId, input.opId);
+
+      return { ok: true } as const;
     }),
   getStripeCustomerPortalUrl: protectedOrganizationProcedure
     .input(
       z.object({
         orgId: z.string(),
+        opId: z.string().optional(),
       }),
     )
     .query(async ({ input, ctx }) => {
@@ -295,45 +284,97 @@ export const cloudBillingRouter = createTRPCRouter({
         session: ctx.session,
       });
 
-      const org = await ctx.prisma.organization.findUnique({
-        where: {
-          id: input.orgId,
-        },
-      });
-      if (!org) {
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "Organization not found",
-        });
-      }
-
-      if (!stripeClient)
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "Stripe client not initialized",
-        });
-
-      const parsedOrg = parseDbOrg(org);
-      let stripeCustomerId = parsedOrg.cloudConfig?.stripe?.customerId;
-      let stripeSubscriptionId =
-        parsedOrg.cloudConfig?.stripe?.activeSubscriptionId;
-      if (!stripeCustomerId || !stripeSubscriptionId) {
-        // Do not create a new customer if the org is on a plan (assigned manually)
+      if (!isCloudBillingEnabled()) {
+        logger.info(
+          "cloudBilling.getStripeCustomerPortalUrl called in non-cloud environment, returning null",
+          { orgId: input.orgId },
+        );
         return null;
       }
 
-      const billingPortalSession =
-        await stripeClient.billingPortal.sessions.create({
-          customer: stripeCustomerId,
-          return_url: `${env.NEXTAUTH_URL}/organization/${input.orgId}/settings/billing`,
+      // Resolved outside the try so the catch can label the failure with the
+      // provider that actually failed. `ChbApiError` extends `Error`, not
+      // `TRPCError`, so a CHB REST failure reaches the wrapper below.
+      let billingProvider: BillingProvider = "stripe";
+      try {
+        const resolved = await resolveBillingService(ctx, input.orgId);
+        billingProvider = resolved.billingProvider;
+        return await resolved.service.getCustomerPortalUrl(input.orgId);
+      } catch (error) {
+        logger.error("cloudBilling.getStripeCustomerPortalUrl:error", {
+          orgId: input.orgId,
+          billingProvider,
+          error,
         });
+        if (error instanceof TRPCError) {
+          throw error;
+        }
+        throw new TRPCError({
+          code: "INTERNAL_SERVER_ERROR",
+          message: billingErrorMessage(billingProvider, error),
+          cause: error as Error,
+        });
+      }
+    }),
+  getInvoices: protectedOrganizationProcedure
+    .input(
+      z.object({
+        orgId: z.string(),
+        limit: z.number().int().min(1).max(100).default(10),
+        startingAfter: z.string().optional(),
+        endingBefore: z.string().optional(),
+      }),
+    )
+    .query(async ({ input, ctx }) => {
+      throwIfNoEntitlement({
+        entitlement: "cloud-billing",
+        sessionUser: ctx.session.user,
+        orgId: input.orgId,
+      });
+      throwIfNoOrganizationAccess({
+        organizationId: input.orgId,
+        scope: "langfuseCloudBilling:CRUD",
+        session: ctx.session,
+      });
 
-      return billingPortalSession.url;
+      if (!isCloudBillingEnabled()) {
+        logger.info(
+          "cloudBilling.getInvoices called in non-cloud environment, returning empty",
+          { orgId: input.orgId },
+        );
+        return { invoices: [], hasMore: false, cursors: {} };
+      }
+
+      let billingProvider: BillingProvider = "stripe";
+      try {
+        const resolved = await resolveBillingService(ctx, input.orgId);
+        billingProvider = resolved.billingProvider;
+        return await resolved.service.getInvoices(input.orgId, {
+          limit: input.limit,
+          startingAfter: input.startingAfter,
+          endingBefore: input.endingBefore,
+        });
+      } catch (error) {
+        logger.error("cloudBilling.getInvoices:error", {
+          orgId: input.orgId,
+          billingProvider,
+          error,
+        });
+        if (error instanceof TRPCError) {
+          throw error;
+        }
+        throw new TRPCError({
+          code: "INTERNAL_SERVER_ERROR",
+          message: billingErrorMessage(billingProvider, error),
+          cause: error as Error,
+        });
+      }
     }),
   getUsage: protectedOrganizationProcedure
     .input(
       z.object({
         orgId: z.string(),
+        opId: z.string().optional(),
       }),
     )
     .query(async ({ input, ctx }) => {
@@ -348,108 +389,66 @@ export const cloudBillingRouter = createTRPCRouter({
         session: ctx.session,
       });
 
-      const organization = await ctx.prisma.organization.findUnique({
-        where: {
-          id: input.orgId,
-        },
-        include: {
-          projects: {
-            select: {
-              id: true,
-            },
-          },
-        },
+      // Return null for non-cloud environments to avoid 500 errors
+      if (!isCloudBillingEnabled()) {
+        logger.info(
+          "cloudBilling.getUsage called in non-cloud environment, returning null",
+          { orgId: input.orgId },
+        );
+        return null;
+      }
+
+      const { service } = await resolveBillingService(ctx, input.orgId);
+
+      return await service.getUsage(input.orgId);
+    }),
+  applyPromotionCode: protectedOrganizationProcedure
+    .input(
+      z.object({
+        orgId: z.string(),
+        code: z.string().min(1),
+        opId: z.string().optional(),
+      }),
+    )
+    .mutation(async ({ input, ctx }) => {
+      throwIfNoEntitlement({
+        entitlement: "cloud-billing",
+        sessionUser: ctx.session.user,
+        orgId: input.orgId,
       });
-      if (!organization) {
+      throwIfNoOrganizationAccess({
+        organizationId: input.orgId,
+        scope: "langfuseCloudBilling:CRUD",
+        session: ctx.session,
+      });
+
+      if (!isCloudBillingEnabled()) {
         throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "Organization not found",
+          code: "PRECONDITION_FAILED",
+          message:
+            "Cloud billing is not available in this environment. This feature requires NEXT_PUBLIC_LANGFUSE_CLOUD_REGION to be configured.",
         });
       }
-      const parsedOrg = parseDbOrg(organization);
 
-      // For Stripe subscriptions, we can get usage from the Stripe Metered Billing API
-      if (
-        stripeClient &&
-        parsedOrg.cloudConfig?.stripe?.customerId &&
-        parsedOrg.cloudConfig?.stripe?.activeSubscriptionId
-      ) {
-        const subscription = await stripeClient.subscriptions.retrieve(
-          parsedOrg.cloudConfig.stripe.activeSubscriptionId,
-        );
-        if (subscription) {
-          const billingPeriod = {
-            start: new Date(subscription.current_period_start * 1000),
-            end: new Date(subscription.current_period_end * 1000),
-          };
+      const { service } = await resolveBillingService(ctx, input.orgId);
 
-          try {
-            const stripeInvoice = await stripeClient.invoices.retrieveUpcoming({
-              subscription: parsedOrg.cloudConfig.stripe.activeSubscriptionId,
-            });
-            const upcomingInvoice = {
-              usdAmount: stripeInvoice.amount_due / 100,
-              date: new Date(stripeInvoice.period_end * 1000),
-            };
-            const usageInvoiceLines = stripeInvoice.lines.data.filter((line) =>
-              Boolean(line.plan?.meter),
-            );
-            const usage = usageInvoiceLines.reduce((acc, line) => {
-              if (line.quantity) {
-                return acc + line.quantity;
-              }
-              return acc;
-            }, 0);
-            // get meter for usage type (units or observations)
-            const meterId = usageInvoiceLines[0]?.plan?.meter;
-            const meter = meterId
-              ? await stripeClient.billing.meters.retrieve(meterId)
-              : undefined;
+      const result = await service.applyPromotionCode(
+        input.orgId,
+        input.code,
+        input.opId,
+      );
 
-            return {
-              usageCount: usage,
-              usageType: meter?.display_name.toLowerCase() ?? "units",
-              billingPeriod,
-              upcomingInvoice,
-            };
-          } catch (e) {
-            logger.error(
-              "Failed to get usage from Stripe, using usage from Clickhouse",
-              {
-                error: e,
-              },
-            );
-          }
-        }
-      }
-
-      // Free plan, usage not tracked on Stripe, get usage from Clickhouse
-      const thirtyDaysAgo = new Date();
-      thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
-      thirtyDaysAgo.setHours(0, 0, 0, 0);
-      const projectIds = organization.projects.map((p) => p.id);
-
-      const [countTraces, countObservations, countScores] = await Promise.all([
-        getTraceCountOfProjectsSinceCreationDate({
-          projectIds,
-          start: thirtyDaysAgo,
-        }),
-        getObservationCountOfProjectsSinceCreationDate({
-          projectIds,
-          start: thirtyDaysAgo,
-        }),
-        getScoreCountOfProjectsSinceCreationDate({
-          projectIds,
-          start: thirtyDaysAgo,
-        }),
-      ]);
-
-      return {
-        usageCount: countTraces + countObservations + countScores,
-        usageType: "units",
-      };
+      return result;
     }),
-  getUsageAlerts: protectedOrganizationProcedure
+  /**
+   * Checks that the org can receive credits and returns the values the client
+   * submits to ClickHouse's credit-request form, which grants the program's
+   * credits to the org's ClickHouse organization. Only the program and code
+   * come from the client; the submitter email and ClickHouse organization id
+   * are inferred server-side.
+   */
+  /** The provider checkout uses, without calling either billing API. */
+  getBillingProvider: protectedOrganizationProcedure
     .input(z.object({ orgId: z.string() }))
     .query(async ({ input, ctx }) => {
       throwIfNoEntitlement({
@@ -463,33 +462,24 @@ export const cloudBillingRouter = createTRPCRouter({
         session: ctx.session,
       });
 
-      const org = await ctx.prisma.organization.findUnique({
-        where: {
-          id: input.orgId,
-        },
-      });
-      if (!org) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Organization not found",
-        });
-      }
+      if (!isCloudBillingEnabled()) return "stripe" as const;
 
-      const parsedOrg = parseDbOrg(org);
-      return parsedOrg.cloudConfig?.usageAlerts || null;
+      const org = await ctx.prisma.organization.findUnique({
+        where: { id: input.orgId },
+      });
+      if (!org) throw new LangfuseNotFoundError("Organization not found");
+
+      return resolveBillingProvider(parseDbOrg(org));
     }),
-  upsertUsageAlerts: protectedOrganizationProcedure
+  /**
+   * Checks the org and the code, and returns what the browser submits to the
+   * credit-request form. Returns null for a code that is not configured.
+   */
+  prepareCouponRedemption: protectedOrganizationProcedure
     .input(
       z.object({
         orgId: z.string(),
-        usageAlerts: z.object({
-          enabled: z.boolean(),
-          threshold: z.number().int().positive(),
-          notifications: z.object({
-            email: z.boolean().default(true),
-            recipients: z.array(z.string().email()),
-          }),
-        }),
+        couponCode: CouponCodeSchema,
       }),
     )
     .mutation(async ({ input, ctx }) => {
@@ -504,156 +494,88 @@ export const cloudBillingRouter = createTRPCRouter({
         session: ctx.session,
       });
 
-      const org = await ctx.prisma.organization.findUnique({
-        where: {
-          id: input.orgId,
-        },
-      });
-      if (!org) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Organization not found",
-        });
-      }
-
-      const parsedOrg = parseDbOrg(org);
-      const stripeCustomerId = parsedOrg.cloudConfig?.stripe?.customerId;
-      const subscriptionId =
-        parsedOrg.cloudConfig?.stripe?.activeSubscriptionId;
-      const currentAlerts = parsedOrg.cloudConfig?.usageAlerts;
-
-      if (!stripeCustomerId || !subscriptionId) {
+      if (!isCloudBillingEnabled()) {
         throw new TRPCError({
           code: "PRECONDITION_FAILED",
           message:
-            "Organization must have a Stripe customer with active subscription to configure usage alerts",
+            "Cloud billing is not available in this environment. This feature requires NEXT_PUBLIC_LANGFUSE_CLOUD_REGION to be configured.",
         });
       }
 
-      if (!stripeClient) {
+      const org = await ctx.prisma.organization.findUnique({
+        where: { id: input.orgId },
+      });
+      if (!org) throw new LangfuseNotFoundError("Organization not found");
+      const parsedOrg = parseDbOrg(org);
+
+      // Every attempt counts, so a code cannot be found by trying many.
+      await assertCouponRedemptionRateLimit(parsedOrg);
+
+      const payload = buildCouponRedemptionPayload({
+        org: parsedOrg,
+        submitterEmail: ctx.session.user.email,
+        couponCode: input.couponCode,
+        couponCodes: env.LANGFUSE_CLOUD_COUPON_CODES,
+      });
+      if (!payload) {
+        logger.info(
+          "cloudBilling.prepareCouponRedemption: unknown coupon code",
+          { orgId: input.orgId },
+        );
+        return null;
+      }
+
+      // Awaited, so every code that reaches the credit-request form has an
+      // audit record, and a failed write fails this request only.
+      await auditLog({
+        session: ctx.session,
+        orgId: input.orgId,
+        resourceType: "organization",
+        resourceId: input.orgId,
+        action: "BillingService.prepareCouponRedemption",
+        after: { program: payload.program },
+      });
+
+      return payload;
+    }),
+  // Untraced: the input carries a coupon code that unlocks trials for any org.
+  redeemEnterpriseTrial: protectedOrganizationProcedureWithoutTracing
+    .input(
+      z.object({
+        orgId: z.string(),
+        code: z.string().min(1).max(256),
+      }),
+    )
+    .mutation(async ({ input, ctx }) => {
+      throwIfNoOrganizationAccess({
+        organizationId: input.orgId,
+        scope: "langfuseCloudBilling:CRUD",
+        session: ctx.session,
+      });
+
+      if (!isCloudBillingEnabled()) {
         throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "Stripe client not initialized",
+          code: "PRECONDITION_FAILED",
+          message:
+            "Enterprise trials are only available on Langfuse Cloud. This feature requires NEXT_PUBLIC_LANGFUSE_CLOUD_REGION to be configured.",
         });
       }
 
-      let updatedAlerts = input.usageAlerts;
+      const enterpriseTrial = await redeemEnterpriseTrial({
+        orgId: input.orgId,
+        code: input.code,
+        coupons: env.LANGFUSE_ENTERPRISE_TRIAL_COUPON_CODES,
+      });
 
-      // Get the meterId for the given subscription
-      const subscription =
-        await stripeClient.subscriptions.retrieve(subscriptionId);
-      if (!subscription) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Stripe subscription not found",
-        });
-      }
-      const meterId = subscription.items.data.filter((subItem) =>
-        Boolean(subItem.plan.meter),
-      )[0]?.plan.meter;
+      auditLog({
+        session: ctx.session,
+        orgId: input.orgId,
+        resourceType: "organization",
+        resourceId: input.orgId,
+        action: "redeemEnterpriseTrial",
+        after: enterpriseTrial,
+      });
 
-      try {
-        const updatedUsageAlertConfig = {
-          enabled: updatedAlerts.enabled,
-          type: "STRIPE",
-          threshold: updatedAlerts.threshold,
-          alertId: currentAlerts?.alertId ?? null, // Keep the existing alert ID if it exists
-          meterId: meterId ?? null, // Use the meter ID from the subscription
-          notifications: {
-            email: updatedAlerts.notifications.email,
-            recipients: updatedAlerts.notifications.recipients,
-          },
-        };
-
-        // Disable the usage alert if it got disabled
-        if (
-          !updatedAlerts.enabled &&
-          currentAlerts?.alertId &&
-          currentAlerts?.enabled
-        ) {
-          await UsageAlertService.getInstance({
-            stripeClient,
-          }).deactivate({ id: currentAlerts?.alertId });
-        }
-
-        // If there is no existing alert, create a new one
-        if (!currentAlerts?.alertId) {
-          const alert = await UsageAlertService.getInstance({
-            stripeClient,
-          }).create({
-            orgId: input.orgId,
-            customerId: stripeCustomerId,
-            meterId,
-            amount: updatedAlerts.threshold,
-          });
-          updatedUsageAlertConfig.alertId = alert.id;
-        }
-
-        // If there is an existing alert with a different amount or meterId, replace it
-        if (
-          updatedAlerts.enabled &&
-          currentAlerts?.alertId &&
-          (currentAlerts?.threshold !== updatedAlerts.threshold ||
-            currentAlerts.meterId !== meterId)
-        ) {
-          const alert = await UsageAlertService.getInstance({
-            stripeClient,
-          }).recreate({
-            orgId: input.orgId,
-            customerId: stripeCustomerId,
-            meterId,
-            existingAlertId: currentAlerts.alertId,
-            amount: updatedAlerts.threshold,
-          });
-          updatedUsageAlertConfig.alertId = alert.id;
-        }
-
-        // If there is an existing, inactive alert, reactivate it
-        if (
-          updatedAlerts.enabled &&
-          currentAlerts?.alertId &&
-          !currentAlerts.enabled
-        ) {
-          await UsageAlertService.getInstance({
-            stripeClient,
-          }).activate({ id: currentAlerts.alertId });
-        }
-
-        // Update organization with new usage alerts configuration
-        const newCloudConfig = {
-          ...parsedOrg.cloudConfig,
-          usageAlerts: updatedUsageAlertConfig,
-        };
-
-        const updatedOrg = await ctx.prisma.organization.update({
-          where: {
-            id: input.orgId,
-          },
-          data: {
-            cloudConfig: newCloudConfig,
-          },
-        });
-
-        await auditLog({
-          session: ctx.session,
-          orgId: input.orgId,
-          resourceType: "organization",
-          resourceId: input.orgId,
-          action: "updateUsageAlerts",
-          before: org,
-          after: updatedOrg,
-        });
-
-        return updatedAlerts;
-      } catch (error) {
-        logger.error("Failed to update usage alerts", {
-          error,
-          orgId: input.orgId,
-        });
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "Failed to update usage alerts",
-        });
-      }
+      return enterpriseTrial;
     }),
 });

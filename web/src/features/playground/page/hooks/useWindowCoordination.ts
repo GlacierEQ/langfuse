@@ -4,6 +4,7 @@ import {
   type WindowCoordinationReturn,
   PLAYGROUND_EVENTS,
 } from "../types";
+import { showErrorToast } from "@/src/features/notifications/showErrorToast";
 
 /**
  * Playground window registry for coordinating actions across multiple playground windows
@@ -33,8 +34,20 @@ const playgroundEventBus = new EventTarget();
  */
 export const useWindowCoordination = (): WindowCoordinationReturn => {
   const [isExecutingAll, setIsExecutingAll] = useState(false);
-  const [executionVersion, setExecutionVersion] = useState(0);
+  const [hasAnyModelConfigured, setHasAnyModelConfigured] = useState(false);
   const executionTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+
+  /**
+   * Check if any registered window has a model configured
+   * Updates the hasAnyModelConfigured state
+   */
+  const checkModelConfiguration = useCallback(() => {
+    const registeredWindows = Array.from(playgroundWindowRegistry.values());
+    const hasModel = registeredWindows.some((handle) =>
+      handle.hasModelConfigured(),
+    );
+    setHasAnyModelConfigured(hasModel);
+  }, []);
 
   /**
    * Register a playground window with the global coordination system
@@ -47,6 +60,9 @@ export const useWindowCoordination = (): WindowCoordinationReturn => {
     (windowId: string, handle: PlaygroundHandle) => {
       playgroundWindowRegistry.set(windowId, handle);
 
+      // Check model configuration after registration
+      checkModelConfiguration();
+
       // Dispatch registration event for potential listeners
       playgroundEventBus.dispatchEvent(
         new CustomEvent(PLAYGROUND_EVENTS.WINDOW_REGISTERED, {
@@ -54,7 +70,7 @@ export const useWindowCoordination = (): WindowCoordinationReturn => {
         }),
       );
     },
-    [],
+    [checkModelConfiguration],
   );
 
   /**
@@ -63,19 +79,25 @@ export const useWindowCoordination = (): WindowCoordinationReturn => {
    *
    * @param windowId - Unique identifier for the window to remove
    */
-  const unregisterWindow = useCallback((windowId: string) => {
-    const wasRegistered = playgroundWindowRegistry.has(windowId);
-    playgroundWindowRegistry.delete(windowId);
+  const unregisterWindow = useCallback(
+    (windowId: string) => {
+      const wasRegistered = playgroundWindowRegistry.has(windowId);
+      playgroundWindowRegistry.delete(windowId);
 
-    if (wasRegistered) {
-      // Dispatch unregistration event for potential listeners
-      playgroundEventBus.dispatchEvent(
-        new CustomEvent(PLAYGROUND_EVENTS.WINDOW_UNREGISTERED, {
-          detail: { windowId },
-        }),
-      );
-    }
-  }, []);
+      if (wasRegistered) {
+        // Check model configuration after unregistration
+        checkModelConfiguration();
+
+        // Dispatch unregistration event for potential listeners
+        playgroundEventBus.dispatchEvent(
+          new CustomEvent(PLAYGROUND_EVENTS.WINDOW_UNREGISTERED, {
+            detail: { windowId },
+          }),
+        );
+      }
+    },
+    [checkModelConfiguration],
+  );
 
   /**
    * Execute all registered playground windows in parallel
@@ -96,44 +118,75 @@ export const useWindowCoordination = (): WindowCoordinationReturn => {
       return;
     }
 
-    setIsExecutingAll(true);
-
-    // Clear any existing timeout
-    if (executionTimeoutRef.current) {
-      clearTimeout(executionTimeoutRef.current);
+    // Check if any window has a model configured
+    const hasModel = registeredWindows.some((handle) =>
+      handle.hasModelConfigured(),
+    );
+    if (!hasModel) {
+      // Don't show error toast - the UI already shows a clear alert banner
+      return;
     }
 
-    // Dispatch execute-all event
+    // Dispatch execute-all event first
     playgroundEventBus.dispatchEvent(
       new CustomEvent(PLAYGROUND_EVENTS.EXECUTE_ALL),
     );
 
-    // Set a timeout to reset the execution state
-    // This provides a fallback in case some windows don't respond
-    executionTimeoutRef.current = setTimeout(() => {
-      setIsExecutingAll(false);
-    }, 30000); // 30 second timeout
-
-    // Monitor execution completion
-    const checkExecutionCompletion = () => {
-      const stillExecuting = Array.from(playgroundWindowRegistry.values()).some(
+    // Check after a short delay if any windows started executing
+    setTimeout(() => {
+      const anyExecuting = Array.from(playgroundWindowRegistry.values()).some(
         (handle) => handle.getIsStreaming(),
       );
 
-      if (!stillExecuting) {
+      if (!anyExecuting) {
+        // No windows are executing - they must all be empty
+        showErrorToast(
+          "No content to execute",
+          "Please add at least one message with content to any window.",
+          {
+            operation: "playground.execute",
+            errorOrigin: "frontend",
+            errorCategory: "user_input",
+          },
+        );
         setIsExecutingAll(false);
+      } else {
+        // At least one window is executing, set global state
+        setIsExecutingAll(true);
+
+        // Clear any existing timeout
         if (executionTimeoutRef.current) {
           clearTimeout(executionTimeoutRef.current);
-          executionTimeoutRef.current = null;
         }
-      } else {
-        // Check again in a short interval
-        setTimeout(checkExecutionCompletion, 500);
-      }
-    };
 
-    // Start monitoring after a short delay to allow windows to start
-    setTimeout(checkExecutionCompletion, 1000);
+        // Set a timeout to reset the execution state
+        // This provides a fallback in case some windows don't respond
+        executionTimeoutRef.current = setTimeout(() => {
+          setIsExecutingAll(false);
+        }, 30000); // 30 second timeout
+
+        // Monitor execution completion
+        const checkExecutionCompletion = () => {
+          const stillExecuting = Array.from(
+            playgroundWindowRegistry.values(),
+          ).some((handle) => handle.getIsStreaming());
+
+          if (!stillExecuting) {
+            setIsExecutingAll(false);
+            if (executionTimeoutRef.current) {
+              clearTimeout(executionTimeoutRef.current);
+              executionTimeoutRef.current = null;
+            }
+          } else {
+            // Check again in a short interval
+            setTimeout(checkExecutionCompletion, 500);
+          }
+        };
+
+        // Start monitoring after a short delay to allow windows to start
+        setTimeout(checkExecutionCompletion, 1000);
+      }
+    }, 500); // Check after 500ms
   }, []);
 
   /**
@@ -184,33 +237,24 @@ export const useWindowCoordination = (): WindowCoordinationReturn => {
     return `Executing ${executingCount} of ${totalCount} windows`;
   }, []);
 
-  /**
-   * Cleanup function to clear timeouts when component unmounts
-   * Prevents memory leaks from lingering timeouts
-   */
+  // Listen for model configuration changes
   useEffect(() => {
-    const handleExecutionChange = () => {
-      setExecutionVersion((v) => v + 1);
+    const handleModelConfigChange = () => {
+      checkModelConfiguration();
     };
 
     playgroundEventBus.addEventListener(
-      PLAYGROUND_EVENTS.WINDOW_EXECUTION_STATE_CHANGE,
-      handleExecutionChange,
+      PLAYGROUND_EVENTS.WINDOW_MODEL_CONFIG_CHANGE,
+      handleModelConfigChange,
     );
 
     return () => {
       playgroundEventBus.removeEventListener(
-        PLAYGROUND_EVENTS.WINDOW_EXECUTION_STATE_CHANGE,
-        handleExecutionChange,
+        PLAYGROUND_EVENTS.WINDOW_MODEL_CONFIG_CHANGE,
+        handleModelConfigChange,
       );
-
-      if (executionTimeoutRef.current) {
-        clearTimeout(executionTimeoutRef.current);
-      }
     };
-  }, []);
-
-  executionVersion;
+  }, [checkModelConfiguration]);
 
   return {
     registerWindow,
@@ -219,20 +263,8 @@ export const useWindowCoordination = (): WindowCoordinationReturn => {
     stopAllWindows,
     getExecutionStatus,
     isExecutingAll,
+    hasAnyModelConfigured,
   };
-};
-
-/**
- * Utility function to get the current playground window registry
- * Useful for debugging and testing purposes
- *
- * @returns Map of windowId to PlaygroundHandle
- */
-export const getPlaygroundWindowRegistry = (): Map<
-  string,
-  PlaygroundHandle
-> => {
-  return playgroundWindowRegistry;
 };
 
 /**
@@ -243,14 +275,4 @@ export const getPlaygroundWindowRegistry = (): Map<
  */
 export const getPlaygroundEventBus = (): EventTarget => {
   return playgroundEventBus;
-};
-
-/**
- * Utility function to get the current window count
- * Useful for UI components that need to display window statistics
- *
- * @returns Number of currently registered windows
- */
-export const getWindowCount = (): number => {
-  return playgroundWindowRegistry.size;
 };

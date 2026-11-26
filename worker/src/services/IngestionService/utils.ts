@@ -1,3 +1,4 @@
+/* eslint-disable no-nested-ternary, @typescript-eslint/no-use-before-define */
 import { JsonNested, Prisma } from "@langfuse/shared";
 import { mergeWith, merge } from "lodash";
 
@@ -9,7 +10,11 @@ export const convertJsonSchemaToRecord = (
   const record: Record<string, string> = {};
 
   // if it's a literal, return the value with "metadata" prefix
-  if (typeof jsonSchema === "string" || typeof jsonSchema === "number") {
+  if (
+    typeof jsonSchema === "string" ||
+    typeof jsonSchema === "number" ||
+    typeof jsonSchema === "boolean"
+  ) {
     record["metadata"] = jsonSchema.toString();
     return record;
   }
@@ -26,21 +31,34 @@ export const convertJsonSchemaToRecord = (
 export const convertPostgresJsonToMetadataRecord = (
   metadata: Prisma.JsonValue,
 ): Record<string, string> => {
-  return typeof metadata === "string"
-    ? { metadata: metadata }
-    : Array.isArray(metadata)
-      ? { metadata: JSON.stringify(metadata) }
-      : (metadata as Record<string, string>);
+  if (
+    typeof metadata === "string" ||
+    typeof metadata === "number" ||
+    typeof metadata === "boolean"
+  ) {
+    return { metadata: String(metadata) };
+  }
+  if (Array.isArray(metadata)) {
+    return { metadata: JSON.stringify(metadata) };
+  }
+  if (metadata && typeof metadata === "object") {
+    return convertRecordValuesToString(metadata as Record<string, unknown>);
+  }
+  return {};
 };
 
 export const convertRecordValuesToString = (
   record: Record<string, unknown>,
 ): Record<string, string> => {
-  for (const key in record) {
-    const value = record[key];
-    record[key] = typeof value === "string" ? value : JSON.stringify(value);
-  }
-  return record as Record<string, string>;
+  // Built via Object.fromEntries rather than `result[key] = ...` so a key
+  // named `__proto__` becomes an ordinary own property instead of invoking
+  // Object.prototype's `__proto__` setter, which would silently drop it.
+  return Object.fromEntries(
+    Object.entries(record).map(([key, value]) => [
+      key,
+      typeof value === "string" ? value : JSON.stringify(value),
+    ]),
+  );
 };
 
 export function overwriteObject(
@@ -65,9 +83,9 @@ export function overwriteObject(
         Object.keys(srcValue).length === 0) // empty object check for cost / usage details
     ) {
       return objValue;
-    } else {
-      return srcValue;
     }
+
+    return srcValue;
   });
 
   result.metadata =

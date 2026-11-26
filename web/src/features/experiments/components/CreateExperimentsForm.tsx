@@ -1,6 +1,9 @@
+/* eslint-disable no-nested-ternary, @typescript-eslint/no-deprecated -- Legacy UI usage retained during migration to design-system components. */
+/* eslint-disable @repo/no-null-render */
 import React, { useState } from "react";
 import { Button } from "@/src/components/ui/button";
-import { Code2, Wand2, Cog, Zap } from "lucide-react";
+import { CheckIcon, Code2, Cog, Wand2 } from "@langfuse/icons";
+import { DropdownIndicator } from "@/src/components/design-system/DropdownIndicator/DropdownIndicator";
 import { api } from "@/src/utils/api";
 import {
   Card,
@@ -17,13 +20,28 @@ import {
   DialogDescription,
   DialogBody,
 } from "@/src/components/ui/dialog";
+import {
+  InputCommand,
+  InputCommandEmpty,
+  InputCommandGroup,
+  InputCommandInput,
+  InputCommandItem,
+  InputCommandList,
+} from "@/src/components/ui/input-command";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/src/components/ui/popover";
 import Link from "next/link";
 import { usePostHogClientCapture } from "@/src/features/posthog-analytics/usePostHogClientCapture";
 import { type CreateExperiment } from "@/src/features/experiments/types";
-import { PromptExperimentsForm } from "@/src/features/experiments/components/PromptExperimentsForm";
+import { MultiStepExperimentForm } from "@/src/features/experiments/components/MultiStepExperimentForm";
 import { RemoteExperimentUpsertForm } from "@/src/features/experiments/components/RemoteExperimentUpsertForm";
 import { RemoteExperimentTriggerModal } from "@/src/features/experiments/components/RemoteExperimentTriggerModal";
+import { useExperimentAccess } from "@/src/features/experiments/hooks/useExperimentAccess";
 import { Skeleton } from "@/src/components/ui/skeleton";
+import { cn } from "@/src/utils/tailwind";
 
 export const CreateExperimentsForm = ({
   projectId,
@@ -36,7 +54,7 @@ export const CreateExperimentsForm = ({
 }: {
   projectId: string;
   setFormOpen: (open: boolean) => void;
-  defaultValues?: Partial<CreateExperiment>;
+  defaultValues?: Partial<Pick<CreateExperiment, "promptId" | "datasetId">>;
   promptDefault?: {
     name: string;
     version: number;
@@ -56,6 +74,7 @@ export const CreateExperimentsForm = ({
   showSDKRunInfoPage?: boolean;
 }) => {
   const capture = usePostHogClientCapture();
+  const { isExperimentsBetaActive, isInitializing } = useExperimentAccess();
   const [showPromptForm, setShowPromptForm] = useState(false);
   const [showRemoteExperimentUpsertForm, setShowRemoteExperimentUpsertForm] =
     useState(false);
@@ -63,13 +82,40 @@ export const CreateExperimentsForm = ({
     showRemoteExperimentTriggerModal,
     setShowRemoteExperimentTriggerModal,
   ] = useState(false);
+  const [datasetPopoverOpen, setDatasetPopoverOpen] = useState(false);
 
   const hasExperimentWriteAccess = useHasProjectAccess({
     projectId,
     scope: "promptExperiments:CUD",
   });
-
-  const datasetId = defaultValues.datasetId;
+  const hasDatasetAccess = useHasProjectAccess({
+    projectId,
+    scope: "datasets:CUD",
+  });
+  const fixedDatasetId = defaultValues.datasetId;
+  const [remoteExperimentDataset, setRemoteExperimentDataset] = useState<
+    { id: string; name?: string } | undefined
+  >(fixedDatasetId ? { id: fixedDatasetId } : undefined);
+  const datasetId = fixedDatasetId ?? remoteExperimentDataset?.id;
+  const remoteExperimentDatasets = api.datasets.allDatasetMeta.useQuery(
+    { projectId },
+    {
+      enabled:
+        showSDKRunInfoPage && !fixedDatasetId && hasExperimentWriteAccess,
+      trpc: {
+        context: {
+          skipBatch: true,
+        },
+      },
+      refetchOnMount: false,
+      refetchOnWindowFocus: false,
+      refetchOnReconnect: false,
+      staleTime: Infinity,
+    },
+  );
+  const selectedRemoteExperimentDataset = remoteExperimentDatasets.data?.find(
+    (dataset) => dataset.id === remoteExperimentDataset?.id,
+  );
 
   const existingRemoteExperiment = api.datasets.getRemoteExperiment.useQuery(
     {
@@ -80,12 +126,31 @@ export const CreateExperimentsForm = ({
       enabled: !!datasetId,
     },
   );
+  const isRemoteExperimentLoading =
+    !!datasetId &&
+    (existingRemoteExperiment.isLoading || existingRemoteExperiment.isFetching);
+  const hasRemoteExperiment = !!existingRemoteExperiment.data;
+  const isRemoteExperimentEnabled =
+    existingRemoteExperiment.data?.enabled !== false;
+  const webhookActionLabel = (() => {
+    if (isRemoteExperimentLoading) {
+      return "Loading...";
+    }
+    if (hasRemoteExperiment) {
+      return "Run";
+    }
+    return "Configure";
+  })();
 
   if (!hasExperimentWriteAccess) {
     return null;
   }
 
-  if (existingRemoteExperiment.isLoading && !!datasetId) {
+  if (
+    existingRemoteExperiment.isLoading &&
+    !!datasetId &&
+    !showSDKRunInfoPage
+  ) {
     return <Skeleton className="h-48 w-full" />;
   }
 
@@ -98,12 +163,12 @@ export const CreateExperimentsForm = ({
     return (
       <>
         <DialogHeader>
-          <DialogTitle>Run Experiment on Dataset</DialogTitle>
+          <DialogTitle>Run Experiment</DialogTitle>
           <DialogDescription>
-            Experiments allow to test iterations of your application or prompt
-            on a dataset. Learn more about datasets and experiments{" "}
+            Experiments allow you to test iterations of your application or
+            prompt on a dataset. Learn more about experiments{" "}
             <Link
-              href="https://langfuse.com/docs/datasets/overview"
+              href="https://langfuse.com/docs/evaluation/dataset-runs/datasets"
               target="_blank"
               className="underline"
             >
@@ -117,15 +182,15 @@ export const CreateExperimentsForm = ({
             <Card className="flex flex-1 flex-col">
               <CardHeader>
                 <CardTitle className="flex items-center gap-2 text-lg">
-                  <Wand2 className="size-4" />
-                  Prompt Experiment
+                  <Wand2 size="base" />
+                  via User Interface
                 </CardTitle>
                 <CardDescription>
-                  Test single prompts and model configurations via Langfuse UI
+                  Test single prompts and model configurations via Langfuse UI.
                 </CardDescription>
               </CardHeader>
               <CardContent>
-                <ul className="list-disc space-y-2 pl-4 text-sm text-muted-foreground">
+                <ul className="text-muted-foreground list-disc space-y-2 pl-4 text-sm">
                   <li>Compare prompt versions</li>
                   <li>Compare model configurations</li>
                   <li>No code required</li>
@@ -134,9 +199,13 @@ export const CreateExperimentsForm = ({
               <CardFooter className="mt-auto flex flex-row gap-2">
                 <Button
                   className="w-full"
-                  onClick={() => setShowPromptForm(true)}
+                  onClick={() => {
+                    setShowPromptForm(true);
+                    setShowRemoteExperimentUpsertForm(false);
+                    setShowRemoteExperimentTriggerModal(false);
+                  }}
                 >
-                  Create
+                  Configure
                 </Button>
                 <Button
                   variant="outline"
@@ -146,7 +215,7 @@ export const CreateExperimentsForm = ({
                     capture("dataset_run:view_prompt_experiment_docs")
                   }
                 >
-                  <Link href="https://langfuse.com/docs/datasets/prompt-experiments">
+                  <Link href="https://langfuse.com/docs/evaluation/dataset-runs/native-run">
                     View Docs
                   </Link>
                 </Button>
@@ -156,41 +225,168 @@ export const CreateExperimentsForm = ({
             <Card className="flex flex-1 flex-col">
               <CardHeader>
                 <CardTitle className="flex items-center gap-2 text-lg">
-                  <Code2 className="size-4" />
-                  Custom Experiment
+                  <Code2 size="base" />
+                  via Webhook
                 </CardTitle>
                 <CardDescription>
-                  Run any experiment via the Langfuse SDKs
+                  Set up an experiment webhook to start remote experiments from
+                  Langfuse. Your service receives the selected dataset and run
+                  config, executes the experiment, and posts results back.
                 </CardDescription>
               </CardHeader>
               <CardContent>
-                <ul className="list-disc space-y-2 pl-4 text-sm text-muted-foreground">
-                  <li>Full control over experiment execution</li>
-                  <li>Custom evaluation logic</li>
-                  <li>Integration with your codebase</li>
+                <ul className="text-muted-foreground list-disc space-y-2 pl-4 text-sm">
+                  <li>Run custom evaluation logic in your service</li>
+                  <li>Keep experiment results in Langfuse</li>
                 </ul>
+                {!fixedDatasetId ? (
+                  <div className="mt-4 space-y-2">
+                    <div className="text-sm font-bold">Dataset</div>
+                    <Popover
+                      open={datasetPopoverOpen}
+                      onOpenChange={setDatasetPopoverOpen}
+                    >
+                      <PopoverTrigger asChild>
+                        <Button
+                          variant="outline"
+                          // eslint-disable-next-line jsx-a11y/role-has-required-aria-props
+                          role="combobox"
+                          aria-expanded={datasetPopoverOpen}
+                          disabled={
+                            remoteExperimentDatasets.isPending ||
+                            remoteExperimentDatasets.data?.length === 0
+                          }
+                          className="w-full justify-between gap-2 px-2 font-normal"
+                        >
+                          {remoteExperimentDatasets.isPending
+                            ? "Loading datasets"
+                            : (selectedRemoteExperimentDataset?.name ??
+                              remoteExperimentDataset?.name ??
+                              "Select a dataset")}
+                          <DropdownIndicator />
+                        </Button>
+                      </PopoverTrigger>
+                      <PopoverContent
+                        className="w-(--radix-popover-trigger-width) overflow-auto p-0"
+                        align="start"
+                      >
+                        <InputCommand>
+                          <InputCommandInput
+                            placeholder="Search datasets..."
+                            className="h-9"
+                            variant="bottom"
+                          />
+                          <InputCommandList>
+                            <InputCommandEmpty>
+                              No dataset found.
+                            </InputCommandEmpty>
+                            <InputCommandGroup>
+                              {remoteExperimentDatasets.data?.map((dataset) => (
+                                <InputCommandItem
+                                  key={dataset.id}
+                                  value={dataset.name}
+                                  onSelect={() => {
+                                    setRemoteExperimentDataset({
+                                      id: dataset.id,
+                                      name: dataset.name,
+                                    });
+                                    setDatasetPopoverOpen(false);
+                                  }}
+                                >
+                                  {dataset.name}
+                                  <CheckIcon
+                                    size="base"
+                                    __rawClassName={cn(
+                                      "ml-auto",
+                                      dataset.id === datasetId
+                                        ? "opacity-100"
+                                        : "opacity-0",
+                                    )}
+                                  />
+                                </InputCommandItem>
+                              ))}
+                            </InputCommandGroup>
+                          </InputCommandList>
+                        </InputCommand>
+                      </PopoverContent>
+                    </Popover>
+                  </div>
+                ) : null}
               </CardContent>
               <CardFooter className="mt-auto flex flex-row gap-2">
-                {!!existingRemoteExperiment.data && datasetId && (
-                  <div className="flex items-start">
+                {hasRemoteExperiment && !isRemoteExperimentLoading ? (
+                  <div className="flex w-full items-start">
                     <Button
-                      className="rounded-r-none"
-                      onClick={() => setShowRemoteExperimentTriggerModal(true)}
+                      className="w-full rounded-r-none"
+                      disabled={
+                        !datasetId ||
+                        !isRemoteExperimentEnabled ||
+                        !hasDatasetAccess
+                      }
+                      title={
+                        !hasDatasetAccess
+                          ? "You do not have permission to run remote experiments"
+                          : isRemoteExperimentEnabled
+                            ? undefined
+                            : "please edit and enable webhook"
+                      }
+                      onClick={() => {
+                        if (
+                          !datasetId ||
+                          !isRemoteExperimentEnabled ||
+                          !hasDatasetAccess
+                        )
+                          return;
+                        setShowRemoteExperimentTriggerModal(true);
+                      }}
                     >
                       Run
                     </Button>
                     <Button
+                      aria-label="Edit remote trigger settings"
                       className="rounded-l-none rounded-r-md border-l-2 px-2"
-                      onClick={() => setShowRemoteExperimentUpsertForm(true)}
+                      title={
+                        !hasDatasetAccess
+                          ? "You do not have permission to configure remote experiments"
+                          : "Edit remote trigger settings"
+                      }
+                      disabled={!hasDatasetAccess}
+                      onClick={() => {
+                        if (!hasDatasetAccess) return;
+                        setShowRemoteExperimentUpsertForm(true);
+                      }}
                     >
-                      <span className="relative mr-1 text-xs">
-                        <Cog className="h-3 w-3" />
-                      </span>
+                      <Cog size="base" />
                     </Button>
                   </div>
+                ) : (
+                  <Button
+                    className="w-full"
+                    disabled={
+                      !datasetId ||
+                      isRemoteExperimentLoading ||
+                      !hasDatasetAccess
+                    }
+                    title={
+                      !hasDatasetAccess
+                        ? "You do not have permission to configure remote experiments"
+                        : undefined
+                    }
+                    onClick={() => {
+                      if (
+                        !datasetId ||
+                        isRemoteExperimentLoading ||
+                        !hasDatasetAccess
+                      )
+                        return;
+                      setShowRemoteExperimentUpsertForm(true);
+                    }}
+                  >
+                    {webhookActionLabel}
+                  </Button>
                 )}
                 <Button
-                  className="flex-1"
+                  className="w-full"
                   variant="outline"
                   asChild
                   onClick={() =>
@@ -198,23 +394,12 @@ export const CreateExperimentsForm = ({
                   }
                 >
                   <Link
-                    href="https://langfuse.com/docs/datasets/get-started"
+                    href="https://langfuse.com/docs/evaluation/dataset-runs/remote-run"
                     target="_blank"
                   >
                     View Docs
                   </Link>
                 </Button>
-                {!existingRemoteExperiment.data && (
-                  <Button
-                    variant="outline"
-                    title="Set up remote experiment in UI trigger"
-                    className="h-8 w-8 flex-shrink-0"
-                    size="icon"
-                    onClick={() => setShowRemoteExperimentUpsertForm(true)}
-                  >
-                    <Zap className="h-4 w-4" />
-                  </Button>
-                )}
               </CardFooter>
             </Card>
           </div>
@@ -226,7 +411,8 @@ export const CreateExperimentsForm = ({
   if (
     showRemoteExperimentTriggerModal &&
     datasetId &&
-    existingRemoteExperiment.data
+    existingRemoteExperiment.data &&
+    hasDatasetAccess
   ) {
     return (
       <RemoteExperimentTriggerModal
@@ -238,7 +424,7 @@ export const CreateExperimentsForm = ({
     );
   }
 
-  if (showRemoteExperimentUpsertForm && datasetId) {
+  if (showRemoteExperimentUpsertForm && datasetId && hasDatasetAccess) {
     return (
       <RemoteExperimentUpsertForm
         projectId={projectId}
@@ -250,15 +436,15 @@ export const CreateExperimentsForm = ({
   }
 
   return (
-    <PromptExperimentsForm
+    <MultiStepExperimentForm
       projectId={projectId}
       setFormOpen={setFormOpen}
       defaultValues={defaultValues}
       promptDefault={promptDefault}
       handleExperimentSettled={handleExperimentSettled}
       handleExperimentSuccess={handleExperimentSuccess}
-      setShowPromptForm={setShowPromptForm}
-      showSDKRunInfoPage={showSDKRunInfoPage}
+      enableLegacyNameValidation={!isInitializing && !isExperimentsBetaActive}
+      useV2Evaluators={!isInitializing && isExperimentsBetaActive}
     />
   );
 };

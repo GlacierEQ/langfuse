@@ -1,4 +1,4 @@
-import { Check, Save } from "lucide-react";
+import { Check } from "@langfuse/icons";
 import { useRouter } from "next/router";
 import { useState } from "react";
 
@@ -11,26 +11,20 @@ import {
   InputCommandItem,
   InputCommandList,
 } from "@/src/components/ui/input-command";
-import {
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
-} from "@/src/components/ui/popover";
-import { usePlaygroundContext } from "@/src/features/playground/page/context";
+import { Popover, PopoverContent } from "@/src/components/ui/popover";
+import { usePlaygroundContext } from "@/src/features/playground/page/context/PlaygroundProvider";
 import usePlaygroundCache from "@/src/features/playground/page/hooks/usePlaygroundCache";
 import { usePostHogClientCapture } from "@/src/features/posthog-analytics/usePostHogClientCapture";
 import useProjectIdFromURL from "@/src/hooks/useProjectIdFromURL";
 import { api } from "@/src/utils/api";
 import { cn } from "@/src/utils/tailwind";
-import DocPopup from "@/src/components/layouts/doc-popup";
+import DocPopup, { DocPopupTrigger } from "@/src/components/layouts/doc-popup";
 import { PromptType } from "@langfuse/shared";
 
-interface SaveToPromptButtonProps {
-  className?: string;
-}
-
-export const SaveToPromptButton: React.FC<SaveToPromptButtonProps> = ({
-  className,
+export const SaveToPromptButton = ({
+  children,
+}: {
+  children: React.ReactNode;
 }) => {
   const [selectedPromptId, setSelectedPromptId] = useState("");
   const { modelParams, messages, output, promptVariables } =
@@ -86,26 +80,24 @@ export const SaveToPromptButton: React.FC<SaveToPromptButtonProps> = ({
 
   return (
     <Popover>
-      <PopoverTrigger asChild>
-        <Button
-          variant="ghost"
-          className={cn("h-6 w-6 p-0 hover:bg-muted", className)}
-          title="Save current configuration as a prompt template for reuse across your project"
-        >
-          <Save size={14} />
-          <span className="sr-only">Save as prompt</span>
-        </Button>
-      </PopoverTrigger>
+      {children}
       <PopoverContent>
         <Button className="mt-2 w-full" onClick={handleNewPrompt}>
           Save as new prompt
         </Button>
         <Divider />
-        <InputCommand className="min-h-[8rem]">
-          <InputCommandInput placeholder="Search chat prompts..." />
+        <InputCommand className="min-h-32">
+          <InputCommandInput
+            placeholder="Search chat prompts..."
+            variant="bottom"
+          />
           <InputCommandEmpty>
             No chat prompt found
-            <DocPopup description="Prompts from the playground can only be saved to 'chat' prompts as they include multiple system/user messages." />
+            <DocPopup description="Prompts from the playground can only be saved to 'chat' prompts as they include multiple system/user messages.">
+              {({ getTriggerProps }) => (
+                <DocPopupTrigger triggerProps={getTriggerProps()} />
+              )}
+            </DocPopup>
           </InputCommandEmpty>
           <InputCommandGroup className="mt-2">
             <InputCommandList>
@@ -126,8 +118,9 @@ export const SaveToPromptButton: React.FC<SaveToPromptButtonProps> = ({
                   }}
                 >
                   <Check
-                    className={cn(
-                      "mr-2 h-4 w-4",
+                    size="base"
+                    __rawClassName={cn(
+                      "mr-2",
                       selectedPromptId === chatPrompt.id
                         ? "opacity-100"
                         : "opacity-0",
@@ -153,7 +146,7 @@ export const SaveToPromptButton: React.FC<SaveToPromptButtonProps> = ({
   );
 };
 
-export function Divider() {
+function Divider() {
   return (
     <div className="my-3 flex flex-row justify-center align-middle">
       <div className="flex flex-1 flex-col">

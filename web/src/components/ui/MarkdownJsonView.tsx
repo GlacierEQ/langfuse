@@ -1,116 +1,150 @@
+/* eslint-disable @repo/no-style-props, @repo/component-file-structure, @typescript-eslint/no-use-before-define */
 import {
+  OpenAIContentParts,
   OpenAIContentSchema,
   type OpenAIOutputAudioType,
-} from "@/src/components/schemas/ChatMlSchema";
-import { StringOrMarkdownSchema } from "@/src/components/schemas/MarkdownSchema";
+} from "@langfuse/shared";
 import { Button } from "@/src/components/ui/button";
 import { PrettyJsonView } from "@/src/components/ui/PrettyJsonView";
-import { MarkdownView } from "@/src/components/ui/MarkdownViewer";
+import { MarkdownView } from "@/src/components/ui/MarkdownView";
 import { type MediaReturnType } from "@/src/features/media/validation";
-import { Check, Copy } from "lucide-react";
+import { Check, Copy } from "@langfuse/icons";
 import { useMemo, useState } from "react";
-import { type z } from "zod/v4";
+import { type z } from "zod";
+import { useMarkdownRenderCharacterLimit } from "@/src/hooks/useMarkdownRenderCharacterLimit";
+import { classifyMediaValue } from "@/src/components/ui/media/mediaUtils";
 
 type MarkdownJsonViewHeaderProps = {
-  title: string;
-  handleOnValueChange: () => void;
-  handleOnCopy: (event?: React.MouseEvent<HTMLButtonElement>) => void;
-  canEnableMarkdown?: boolean;
+  title: string | React.ReactNode;
+  titleIcon?: React.ReactNode;
+  copyButton?: {
+    onCopy: (event: React.MouseEvent<HTMLButtonElement>) => void;
+  };
   controlButtons?: React.ReactNode;
 };
 
 export function MarkdownJsonViewHeader({
   title,
-  handleOnValueChange: _handleOnValueChange,
-  handleOnCopy,
-  canEnableMarkdown: _canEnableMarkdown = true,
+  titleIcon,
+  copyButton,
   controlButtons,
 }: MarkdownJsonViewHeaderProps) {
   const [isCopied, setIsCopied] = useState(false);
 
   return (
-    <div className="flex flex-row items-center justify-between px-1 py-1 text-sm font-medium capitalize">
-      {title}
-      <div className="mr-1 flex min-w-0 flex-shrink flex-row items-center gap-1">
+    <div className="io-message-header flex h-8 flex-row items-center justify-between px-1 text-sm font-bold capitalize">
+      {/* Masked from session recordings: the title can be a customer-provided
+          message `name` (or tool name) rather than a fixed role string. */}
+      <div className="ph-no-capture flex items-center gap-2">
+        {titleIcon}
+        {title}
+      </div>
+      <div className="mr-1 flex min-w-0 shrink flex-row items-center gap-1 opacity-0 transition-opacity group-hover/iosection:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100">
         {controlButtons}
-        <Button
-          title="Copy to clipboard"
-          variant="ghost"
-          size="icon-xs"
-          type="button"
-          onClick={(event) => {
-            setIsCopied(true);
-            handleOnCopy(event);
-            setTimeout(() => setIsCopied(false), 1000);
-          }}
-          className="-mr-2 hover:bg-border"
-        >
-          {isCopied ? (
-            <Check className="h-3 w-3" />
-          ) : (
-            <Copy className="h-3 w-3" />
-          )}
-        </Button>
+        {copyButton && (
+          <Button
+            title="Copy to clipboard"
+            variant="ghost"
+            size="icon-xs"
+            type="button"
+            onClick={(event) => {
+              setIsCopied(true);
+              copyButton.onCopy(event);
+              setTimeout(() => setIsCopied(false), 1000);
+            }}
+            className="text-muted-foreground hover:text-foreground hover:bg-transparent"
+          >
+            {isCopied ? (
+              <Check size="base" color="default" />
+            ) : (
+              <Copy size="base" color="default" />
+            )}
+          </Button>
+        )}
       </div>
     </div>
   );
 }
 
-const isSupportedMarkdownFormat = (
+/**
+ * Whether `content` renders through MarkdownView (inline text/image/audio
+ * parts) rather than as a JSON table. Narrows to the schema's INPUT type:
+ * `MediaReferenceStringSchema` transforms `@@@langfuseMedia:…@@@` into a parsed
+ * object, and the renderer's own part guards re-validate the untransformed
+ * shape — so the raw content is what must reach it (LFE-14815).
+ *
+ * Exported so callers deduping the media strip against what rendered inline
+ * ask the same question the renderer answered.
+ */
+export const canRenderContentAsMarkdown = (
   content: unknown,
-  contentValidation: z.ZodSafeParseResult<z.infer<typeof OpenAIContentSchema>>,
-): content is z.infer<typeof OpenAIContentSchema> => contentValidation.success;
+  characterLimit: number,
+): content is z.input<typeof OpenAIContentSchema> =>
+  (OpenAIContentSchema.safeParse(content).success ||
+    isOpenAIContentWithExternalS3Image(content)) &&
+  // Don't render if markdown content is huge
+  JSON.stringify(content || {}).length <= characterLimit;
 
-// MarkdownJsonView will render markdown if `isMarkdownEnabled` (global context) is true and the content is valid markdown
-// otherwise, if content is valid markdown will render JSON with switch to enable markdown globally
+const isOpenAIContentWithExternalS3Image = (content: unknown) => {
+  if (!Array.isArray(content)) return false;
+
+  let hasExternalS3Image = false;
+  const hasOnlyRenderableParts = content.every((part) => {
+    if (
+      typeof part === "object" &&
+      part !== null &&
+      part.type === "image_url" &&
+      typeof part.image_url === "object" &&
+      part.image_url !== null
+    ) {
+      const descriptor = classifyMediaValue(part.image_url.url);
+      if (descriptor?.kind === "s3") {
+        hasExternalS3Image = true;
+        return true;
+      }
+    }
+
+    return OpenAIContentParts.safeParse([part]).success;
+  });
+
+  return hasExternalS3Image && hasOnlyRenderableParts;
+};
+
 export function MarkdownJsonView({
   content,
-  title,
   className,
-  customCodeHeaderClassName,
   audio,
   media,
 }: {
   content?: unknown;
-  title?: string;
   className?: string;
-  customCodeHeaderClassName?: string;
   audio?: OpenAIOutputAudioType;
   media?: MediaReturnType[];
 }) {
-  const stringOrValidatedMarkdown = useMemo(
-    () => StringOrMarkdownSchema.safeParse(content),
-    [content],
-  );
-  const validatedOpenAIContent = useMemo(
-    () => OpenAIContentSchema.safeParse(content),
-    [content],
-  );
-
-  const canEnableMarkdown = isSupportedMarkdownFormat(
-    content,
-    validatedOpenAIContent,
+  const characterLimit = useMarkdownRenderCharacterLimit();
+  // Boxed so a renderable `null` content stays distinguishable from
+  // "not renderable as markdown", without re-widening the narrowed type.
+  const markdownContent = useMemo(
+    () =>
+      canRenderContentAsMarkdown(content, characterLimit)
+        ? { value: content }
+        : null,
+    [content, characterLimit],
   );
 
-  return (
-    <>
-      {canEnableMarkdown ? (
-        <MarkdownView
-          markdown={stringOrValidatedMarkdown.data ?? content}
-          title={title}
-          customCodeHeaderClassName={customCodeHeaderClassName}
-          audio={audio}
-          media={media}
-        />
-      ) : (
-        <PrettyJsonView
-          json={content ?? (audio ? { audio } : null)}
-          title={title}
-          className={className}
-          media={media}
-          currentView="pretty"
-        />
-      )}
-    </>
+  return markdownContent ? (
+    <MarkdownView
+      markdown={markdownContent.value}
+      audio={audio}
+      media={media}
+    />
+  ) : (
+    <div className={className}>
+      <PrettyJsonView
+        json={content ?? (audio ? { audio } : null)}
+        media={media}
+        currentView="pretty"
+      />
+    </div>
   );
 }

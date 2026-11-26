@@ -1,21 +1,23 @@
 import { type NextApiRequest, type NextApiResponse } from "next";
-import { logger } from "@langfuse/shared/src/server";
+import {
+  logger,
+  getSelfHostedInstancePlanServerSide,
+} from "@langfuse/shared/src/server";
 import { AdminApiAuthService } from "@/src/ee/features/admin-api/server/adminApiAuth";
 import {
   handleGetOrganizationById,
   handleUpdateOrganization,
   handleDeleteOrganization,
 } from "@/src/ee/features/admin-api/server/organizations/organizationById";
-import { hasEntitlementBasedOnPlan } from "@/src/features/entitlements/server/hasEntitlement";
-import { getSelfHostedInstancePlanServerSide } from "@/src/features/entitlements/server/getPlan";
+import { hasEntitlementBasedOnPlan } from "@langfuse/shared";
 
 export default async function handler(
   req: NextApiRequest,
   res: NextApiResponse,
 ) {
   try {
-    // Verify admin API authentication, but allow non-langfuse cloud use-cases
-    if (!AdminApiAuthService.handleAdminAuth(req, res, false)) {
+    // Verify admin API authentication, only allow on self-hosted (not on Langfuse Cloud)
+    if (!AdminApiAuthService.handleAdminAuth(req, res)) {
       return;
     }
 

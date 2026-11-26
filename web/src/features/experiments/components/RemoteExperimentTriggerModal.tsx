@@ -1,7 +1,8 @@
+/* eslint-disable @typescript-eslint/no-deprecated -- Legacy UI usage retained during migration to design-system components. */
 import React from "react";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { z } from "zod/v4";
+import { z } from "zod";
 import { Button } from "@/src/components/ui/button";
 import {
   DialogBody,
@@ -21,12 +22,11 @@ import {
 } from "@/src/components/ui/form";
 import { CodeMirrorEditor } from "@/src/components/editor/CodeMirrorEditor";
 import { api } from "@/src/utils/api";
-import { useHasProjectAccess } from "@/src/features/rbac/utils/checkProjectAccess";
 import { showSuccessToast } from "@/src/features/notifications/showSuccessToast";
 import { showErrorToast } from "@/src/features/notifications/showErrorToast";
-import { Loader2 } from "lucide-react";
 import { getFormattedPayload } from "@/src/features/experiments/utils/format";
 import { type Prisma } from "@langfuse/shared";
+import { Spinner } from "@/src/components/design-system/Spinner/Spinner";
 
 const RemoteExperimentTriggerSchema = z.object({
   payload: z.string(),
@@ -50,11 +50,6 @@ export const RemoteExperimentTriggerModal = ({
   };
   setShowTriggerModal: (show: boolean) => void;
 }) => {
-  const hasDatasetAccess = useHasProjectAccess({
-    projectId,
-    scope: "datasets:CUD",
-  });
-
   const dataset = api.datasets.byId.useQuery({
     projectId,
     datasetId,
@@ -70,24 +65,37 @@ export const RemoteExperimentTriggerModal = ({
   const runRemoteExperimentMutation =
     api.datasets.triggerRemoteExperiment.useMutation({
       onSuccess: (data) => {
-        if (data.success) {
+        if (data.success && data.skipped) {
+          showErrorToast(
+            "Trigger is disabled",
+            "Enable the trigger in settings to run remote experiments.",
+            {
+              operation: "remote_experiment.trigger",
+              errorOrigin: "backend",
+              errorCategory: "product_state",
+            },
+            "WARNING",
+          );
+        } else if (data.success) {
           showSuccessToast({
-            title: "Experiment started",
-            description: "Your experiment may take a few minutes to complete.",
+            operation: "remote_experiment.trigger",
+            title: "Remote experiment triggered",
+            description:
+              "Your remote experiment may take a few minutes to complete.",
           });
         } else {
           showErrorToast(
-            "Failed to start experiment",
-            "Please try again or check your remote experiment configuration.",
+            "Failed to trigger remote experiment",
+            data.error ||
+              "Please try again or check your remote experiment configuration.",
+            {
+              operation: "remote_experiment.trigger",
+              errorOrigin: "backend",
+              errorCategory: "internal",
+            },
           );
         }
         setShowTriggerModal(false);
-      },
-      onError: (error) => {
-        showErrorToast(
-          error.message || "Failed to start experiment",
-          "Please try again or check your remote experiment configuration.",
-        );
       },
     });
 
@@ -95,7 +103,7 @@ export const RemoteExperimentTriggerModal = ({
     if (data.payload.trim()) {
       try {
         JSON.parse(data.payload);
-      } catch (error) {
+      } catch {
         form.setError("payload", {
           message: "Invalid JSON format",
         });
@@ -110,10 +118,6 @@ export const RemoteExperimentTriggerModal = ({
     });
   };
 
-  if (!hasDatasetAccess) {
-    return null;
-  }
-
   return (
     <>
       <DialogHeader>
@@ -124,7 +128,7 @@ export const RemoteExperimentTriggerModal = ({
         >
           ← Back
         </Button>
-        <DialogTitle>Run remote experiment</DialogTitle>
+        <DialogTitle>Run remote dataset run</DialogTitle>
         <DialogDescription>
           This action will send the following information to{" "}
           <strong>{remoteExperimentConfig.url}</strong>.
@@ -142,8 +146,8 @@ export const RemoteExperimentTriggerModal = ({
                   <FormItem>
                     <FormLabel>Config</FormLabel>
                     <FormDescription>
-                      Confirm the config you want to send to the remote
-                      experiment URL along with the{" "}
+                      Confirm the config you want to send to the remote dataset
+                      run URL along with the{" "}
                       <strong>{dataset.data?.name}</strong> dataset information.
                     </FormDescription>
                     <FormControl>
@@ -169,16 +173,18 @@ export const RemoteExperimentTriggerModal = ({
                 type="button"
                 variant="outline"
                 onClick={() => setShowTriggerModal(false)}
-                disabled={runRemoteExperimentMutation.isLoading}
+                disabled={runRemoteExperimentMutation.isPending}
               >
                 Cancel
               </Button>
               <Button
                 type="submit"
-                disabled={runRemoteExperimentMutation.isLoading}
+                disabled={runRemoteExperimentMutation.isPending}
               >
-                {runRemoteExperimentMutation.isLoading && (
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                {runRemoteExperimentMutation.isPending && (
+                  <div className="mr-2">
+                    <Spinner size="sm" />
+                  </div>
                 )}
                 Run
               </Button>

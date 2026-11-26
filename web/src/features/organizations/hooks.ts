@@ -1,3 +1,5 @@
+/* eslint-disable @typescript-eslint/no-use-before-define */
+import { env } from "@/src/env.mjs";
 import { useSession } from "next-auth/react";
 import { useRouter } from "next/router";
 
@@ -12,13 +14,35 @@ export const useQueryOrganization = () => {
   );
 };
 
-export const useOrganization = (organizationId: string | null) => {
+const useOrganization = (organizationId: string | null) => {
   const session = useSession();
-  if (organizationId === null) return null;
 
-  const organization = session.data?.user?.organizations.find(
-    (org) => org.id === organizationId,
+  if (!organizationId) return null;
+
+  return (
+    session.data?.user?.organizations.find(
+      (org) => org.id === organizationId,
+    ) ?? null
   );
+};
 
-  return organization ?? null;
+export const useLangfuseCloudRegion = () => {
+  const region = env.NEXT_PUBLIC_LANGFUSE_CLOUD_REGION ?? undefined;
+
+  if (!region) {
+    return {
+      isLangfuseCloud: false,
+      region: undefined,
+    } as const;
+  }
+
+  return {
+    isLangfuseCloud: true,
+    region,
+  } as const;
+};
+
+export const useLangfuseV4WriteMode = () => {
+  const session = useSession();
+  return session.data?.environment.v4WriteMode ?? null;
 };

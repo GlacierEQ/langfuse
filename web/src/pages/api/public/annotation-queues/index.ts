@@ -1,57 +1,42 @@
-import { prisma } from "@langfuse/shared/src/db";
 import { withMiddlewares } from "@/src/features/public-api/server/withMiddlewares";
 import { createAuthedProjectAPIRoute } from "@/src/features/public-api/server/createAuthedProjectAPIRoute";
 import {
+  CreateAnnotationQueueBody,
+  CreateAnnotationQueueResponse,
   GetAnnotationQueuesQuery,
   GetAnnotationQueuesResponse,
 } from "@/src/features/public-api/types/annotation-queues";
-
+import {
+  createAnnotationQueueForApi,
+  listAnnotationQueuesForApi,
+} from "@/src/features/annotation-queues/server/publicAnnotationQueueService";
 export default withMiddlewares({
-  // NOTE: Post API requires entitlement check
   GET: createAuthedProjectAPIRoute({
     name: "Get annotation queues",
+    action: "annotationQueues:read",
     querySchema: GetAnnotationQueuesQuery,
     responseSchema: GetAnnotationQueuesResponse,
-    fn: async ({ query, auth }) => {
-      const [queues, totalItems] = await Promise.all([
-        prisma.annotationQueue.findMany({
-          where: {
-            projectId: auth.scope.projectId,
-          },
-          orderBy: [
-            {
-              createdAt: "desc",
-            },
-            {
-              id: "desc",
-            },
-          ],
-          take: query.limit,
-          skip: (query.page - 1) * query.limit,
-        }),
-        prisma.annotationQueue.count({
-          where: {
-            projectId: auth.scope.projectId,
-          },
-        }),
-      ]);
+    rateLimitResource: "annotation-queues",
+    fn: async ({ query, auth }) =>
+      await listAnnotationQueuesForApi({
+        projectId: auth.scope.projectId,
+        page: query.page,
+        limit: query.limit,
+      }),
+  }),
 
-      return {
-        data: queues.map((queue) => ({
-          id: queue.id,
-          name: queue.name,
-          description: queue.description,
-          scoreConfigIds: queue.scoreConfigIds,
-          createdAt: queue.createdAt,
-          updatedAt: queue.updatedAt,
-        })),
-        meta: {
-          page: query.page,
-          limit: query.limit,
-          totalItems,
-          totalPages: Math.ceil(totalItems / query.limit),
-        },
-      };
-    },
+  POST: createAuthedProjectAPIRoute({
+    name: "Create annotation queue",
+    action: "annotationQueues:CUD",
+    bodySchema: CreateAnnotationQueueBody,
+    responseSchema: CreateAnnotationQueueResponse,
+    rateLimitResource: "annotation-queues",
+    fn: async ({ body, auth }) =>
+      await createAnnotationQueueForApi({
+        projectId: auth.scope.projectId,
+        plan: auth.scope.plan,
+        input: body,
+        auditScope: auth.scope,
+      }),
   }),
 });
